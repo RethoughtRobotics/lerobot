@@ -71,6 +71,31 @@ def _json_stats_to_tensors(stats: dict, device: torch.device) -> dict:
     return out
 
 
+def parse_state_dims(spec: str | None) -> list[int] | None:
+    """'0-9' or '9' or '0-2,9' to indices into the 17-D state ([tcp.xyz 0-2, R_tcp cols 3-8, gripper 9,
+    joints 10-16]); None keeps all 17."""
+    if spec is None:
+        return None
+    dims = []
+    for part in spec.split(","):
+        lo, _, hi = part.strip().partition("-")
+        dims.extend(range(int(lo), int(hi or lo) + 1))
+    if not dims or len(set(dims)) != len(dims) or not all(0 <= d < 17 for d in dims):
+        raise SystemExit(f"--state_dims {spec!r}: need distinct indices in 0..16")
+    return dims
+
+
+def select_state_stats(stats: dict, dims: list[int]) -> dict:
+    """The 17-D state's stats cut to `dims`. Every other key, the action's included, is left exactly as
+    computed, so an ablation normalizes its actions identically to the full-state run."""
+    out = dict(stats)
+    out["observation.state"] = {
+        name: ([v[d] for d in dims] if isinstance(v, list) and len(v) == 17 else v)
+        for name, v in stats["observation.state"].items()
+    }
+    return out
+
+
 DEFAULT_CHUNK_SIZE = {"act": 100, "smolvla": 50, "multi_task_dit": 32, "vita": 32}
 FPS = 25
 
@@ -272,7 +297,8 @@ def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
         return optimizer, scheduler
 
 
-def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None) -> None:
+def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None,
+              state_dims: list[int] | None = None) -> None:
     ckpt_dir = output_dir / "checkpoints" / f"{step:06d}"
     model_dir = ckpt_dir / "pretrained_model"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -295,6 +321,10 @@ def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: 
     # Save stats alongside the model so inference can reconstruct normalization
     with open(model_dir / "normalization_stats.json", "w") as f:
         json.dump(stats, f, indent=2)
+    if state_dims is not None:
+        # Which of the 17-D state's dimensions the policy sees, in order: inference must cut the same ones.
+        with open(model_dir / "state_dims.json", "w") as f:
+            json.dump({"of": 17, "dims": state_dims}, f)
 
     # Save optimizer state
     torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
@@ -392,6 +422,13 @@ def train(args):
                       f"_ep{len(train_episodes)}-{split_tag}.json")
         stats_json = load_or_compute_stats(stats_path, args.dataset_repo_id, dataset_dir, args.video_backend,
                                            chunk_size, action_offsets[0], train_episodes)
+    state_dims = parse_state_dims(args.state_dims)
+    if state_dims is not None:
+        if args.init_from:
+            raise SystemExit("--state_dims with --init_from: the checkpoint's state layout is fixed")
+        # The cache holds the full 17-D stats; only the state's are cut, the action's stay as computed.
+        stats_json = select_state_stats(stats_json, state_dims)
+        logger.info(f"State dims kept: {state_dims} of 17")
     tensor_stats = _json_stats_to_tensors(stats_json, device)
 
     # ── dataset ───────────────────────────────────────────────────────────────
@@ -413,7 +450,7 @@ def train(args):
         # Ship uint8 frames from DataLoader workers (4x less IPC than float32); converted on GPU below.
         return_uint8=True,
     )
-    train_dataset = CupToContainerDataset(base_train, stats_json, cameras=args.cameras)
+    train_dataset = CupToContainerDataset(base_train, stats_json, cameras=args.cameras, state_dims=state_dims)
     logger.info(f"Cameras: {train_dataset.meta.camera_keys}")
     logger.info(f"Training frames: {len(train_dataset)}")
 
@@ -434,7 +471,7 @@ def train(args):
             base = LeRobotDataset(repo_id=args.corrections_repo_id, root=args.corrections_dir,
                                   delta_timestamps=delta_timestamps, episodes=episodes,
                                   video_backend=args.video_backend, return_uint8=True)
-            frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras), image_shapes, extra)
+            frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras, state_dims=state_dims), image_shapes, extra)
             return base, frames
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
@@ -542,7 +579,7 @@ def train(args):
             video_backend=args.video_backend,
             return_uint8=True,
         )
-        val_dataset = CupToContainerDataset(base_val, stats_json, cameras=args.cameras)
+        val_dataset = CupToContainerDataset(base_val, stats_json, cameras=args.cameras, state_dims=state_dims)
         logger.info(f"Validation frames: {len(val_dataset)} (episodes {val_episodes})")
         val_workers = min(4, args.num_workers)
         val_dataloader = torch.utils.data.DataLoader(
@@ -698,7 +735,7 @@ def train(args):
             if ema is not None:
                 ema.store(policy.parameters())
                 ema.copy_to(policy.parameters())
-            save_ckpt(policy, optimizer, scheduler, step, output_dir, stats_json, plain)
+            save_ckpt(policy, optimizer, scheduler, step, output_dir, stats_json, plain, state_dims)
             if ema is not None:
                 ema.restore(policy.parameters())
 
@@ -777,6 +814,9 @@ def parse_args():
                         "'intervention' column; 0: off)")
     p.add_argument("--corrections_weight", type=int, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
+    p.add_argument("--state_dims", default=None,
+                   help="Keep only these of the 17 state dims, e.g. '0-9' (TCP pose + gripper) or '9' (gripper); "
+                        "0-2 tcp.xyz, 3-8 R_tcp cols, 9 gripper, 10-16 joints (default: all 17)")
     p.add_argument("--corrections_val_episodes", type=int, nargs="*", default=[],
                    help="Correction episodes held out for validation (default: none, every one trains)")
     return p.parse_args()

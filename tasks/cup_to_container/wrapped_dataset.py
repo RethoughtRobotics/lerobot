@@ -6,6 +6,7 @@ Wraps a LeRobotDataset and:
   - transforms action             (K, 8) → (K, 7)  TCP-relative
   - exposes a patched meta.features with the new shapes
   - optionally drops cameras (e.g. train wrist-only)
+  - optionally keeps only some of the 17 state dimensions (state ablations)
   - exposes patched meta.stats (passed in at construction)
 """
 import copy
@@ -59,12 +60,12 @@ class _PatchedMeta:
         return getattr(self._meta, name)
 
 
-def _patch_features(original_features: dict, drop_keys: list[str]) -> dict:
+def _patch_features(original_features: dict, drop_keys: list[str], state_dims: list[int] | None = None) -> dict:
     """Return a copy of the dataset feature dict with updated shapes for our transformed keys."""
     features = {k: v for k, v in copy.deepcopy(original_features).items() if k not in drop_keys}
-    # observation.state: 15 → 17
+    # observation.state: 15 to 17 (or the kept subset of the 17)
     if "observation.state" in features:
-        features["observation.state"]["shape"] = [17]
+        features["observation.state"]["shape"] = [len(state_dims) if state_dims is not None else 17]
         # Drop 'names' so lerobot doesn't try to use the old 15-item list
         features["observation.state"].pop("names", None)
     # action: 8 → 7  (per-step shape; lerobot uses this for the action feature)
@@ -89,17 +90,21 @@ class CupToContainerDataset(torch.utils.data.Dataset):
     100 steps including the repeated last-frame hold (see spec §3).
     """
 
-    def __init__(self, base_dataset, stats: dict, cameras: list[str] | None = None):
+    def __init__(self, base_dataset, stats: dict, cameras: list[str] | None = None,
+                 state_dims: list[int] | None = None):
         """`cameras`: video/image keys to keep; None keeps all. Dropped cameras are removed from
-        both the samples and meta.features, so the policy is built without them."""
+        both the samples and meta.features, so the policy is built without them.
+        `state_dims`: indices into the 17-D state to keep, in order; None keeps all 17. `stats` must
+        already hold the matching state stats (train.py's select_state_stats)."""
         self._dataset = base_dataset
+        self._state_idx = None if state_dims is None else torch.as_tensor(state_dims, dtype=torch.long)
         all_cameras = list(base_dataset.meta.camera_keys)
         if cameras is not None:
             unknown = set(cameras) - set(all_cameras)
             if unknown:
                 raise ValueError(f"Unknown cameras {sorted(unknown)}; dataset has {all_cameras}")
         self._drop = [] if cameras is None else [k for k in all_cameras if k not in cameras]
-        patched_features = _patch_features(dict(base_dataset.meta.features), self._drop)
+        patched_features = _patch_features(dict(base_dataset.meta.features), self._drop, state_dims)
         self.meta = _PatchedMeta(base_dataset.meta, patched_features, stats)
 
     def __len__(self) -> int:
@@ -114,7 +119,8 @@ class CupToContainerDataset(torch.utils.data.Dataset):
         action_raw = sample["action"]              # (K, 8) float32 tensor
         current_state = state_raw if state_raw.ndim == 1 else state_raw[-1]
 
-        sample["observation.state"] = state_history_to_17d_torch(state_raw)   # (17,) or (S, 17)
+        state = state_history_to_17d_torch(state_raw)                         # (17,) or (S, 17)
+        sample["observation.state"] = state if self._state_idx is None else state[..., self._state_idx]
         # Actions are relative to the current pose, even when the window starts in the past.
         sample["action"] = tcp_relative_torch(action_raw, current_state)       # (K, 7)
 
