@@ -423,9 +423,15 @@ def train(args):
         stats_json = load_or_compute_stats(stats_path, args.dataset_repo_id, dataset_dir, args.video_backend,
                                            chunk_size, action_offsets[0], train_episodes)
     state_dims = parse_state_dims(args.state_dims)
-    if state_dims is not None:
-        if args.init_from:
+    if args.init_from:
+        if state_dims is not None:
             raise SystemExit("--state_dims with --init_from: the checkpoint's state layout is fixed")
+        # A state-ablation checkpoint: its saved stats are already cut, so only the data must be cut the same way.
+        dims_file = Path(args.init_from) / "state_dims.json"
+        if dims_file.exists():
+            state_dims = json.loads(dims_file.read_text())["dims"]
+            logger.info(f"State dims of {args.init_from}: {state_dims} of 17")
+    elif state_dims is not None:
         # The cache holds the full 17-D stats; only the state's are cut, the action's stay as computed.
         stats_json = select_state_stats(stats_json, state_dims)
         logger.info(f"State dims kept: {state_dims} of 17")
