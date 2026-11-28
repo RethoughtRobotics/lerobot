@@ -676,6 +676,7 @@ def train(args):
     policy.train()
     dl_iter = [iter(dataloader)]  # a list, so next_batch can start a new pass
     recent_losses = []
+    recent_cos = []  # PCGrad: cosine of the base and extra gradients, per step with both sources
     t_start = time.perf_counter()
 
     learn_params = [p for p in policy.parameters() if p.requires_grad]
@@ -720,6 +721,8 @@ def train(args):
             ema.step(policy.parameters())
 
         recent_losses.append(loss.item())
+        if isinstance(output_dict, dict) and "grad_cos" in output_dict:
+            recent_cos.append(output_dict["grad_cos"])
 
         if step % args.log_freq == 0:
             avg_loss = sum(recent_losses) / len(recent_losses)
@@ -729,7 +732,10 @@ def train(args):
             sps = step / elapsed
             logger.info(f"step {step:6d}/{args.steps}  loss={avg_loss:.4f}  "
                         f"lr={lr:.2e}  {sps:.1f} steps/s  "
-                        f"eta={((args.steps - step) / sps / 3600):.1f}h")
+                        f"eta={((args.steps - step) / sps / 3600):.1f}h" +
+                        (f"  grad_cos={np.mean(recent_cos):.3f} conflict={np.mean(np.array(recent_cos) < 0):.2f}"
+                         if recent_cos else ""))
+            recent_cos.clear()
             if use_wandb:
                 extra = ({f"train/{k}": v for k, v in output_dict.items() if isinstance(v, (int, float))}
                          if isinstance(output_dict, dict) else {})
