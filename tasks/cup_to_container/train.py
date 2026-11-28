@@ -48,6 +48,7 @@ from lerobot.utils.random_utils import set_seed
 
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
+from warmstart import SOURCE_KEY, DecayBranch, Tagged, pcgrad_backward, wsd_lambda
 from wrapped_dataset import CupToContainerDataset, split_episodes
 
 # The Multi-Task DiT's denoiser layers LoRA adapts: each transformer block's attention projections and
@@ -484,7 +485,10 @@ def train(args):
         corrections = (corr_base, corr_train_episodes)
         logger.info(f"Correction frames: {len(corr_frames)} (episodes {corr_train_episodes}, "
                     f"sampled {args.corrections_weight}x), validation episodes {corr_val_episodes}")
-        train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
+        if args.pcgrad:
+            train_set = torch.utils.data.ConcatDataset([Tagged(train_dataset, 0), Tagged(corr_frames, 1)])
+        else:
+            train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
     else:
         train_set = train_dataset
 
@@ -517,8 +521,9 @@ def train(args):
     if args.lora_rank:
         from torch.optim.lr_scheduler import CosineAnnealingLR
 
-        optimizer = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.0)
-        scheduler = CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=args.lr * 0.1)
+        lr = args.lr or 1e-4
+        optimizer = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=lr, weight_decay=0.0)
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=lr * 0.1)
     else:
         if args.warmup_steps is not None:
             # Warm starts: the checkpoint's schedule ended near zero, so ramp back up instead of jumping.
@@ -526,7 +531,18 @@ def train(args):
                 raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
             policy.config.scheduler_warmup_steps = args.warmup_steps
             logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
+        if args.lr is not None:
+            if not hasattr(policy.config, "optimizer_lr"):
+                raise SystemExit(f"--lr: {args.policy_type} has no optimizer_lr")
+            policy.config.optimizer_lr = args.lr
+            logger.info(f"Peak learning rate: {args.lr}")
         optimizer, scheduler = build_optimizer(args.policy_type, policy, args.steps)
+        if args.schedule == "wsd":
+            # The preset's param groups and their lr ratios are kept; only the schedule changes.
+            warmup = args.warmup_steps if args.warmup_steps is not None else 0
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(warmup))
+            logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {args.decay_steps} "
+                        f"steps at {args.decay_at}")
 
     # ── sampler & dataloader ──────────────────────────────────────────────────
     ep_meta = base_train.meta.episodes
@@ -658,31 +674,46 @@ def train(args):
 
     # ── training loop ─────────────────────────────────────────────────────────
     policy.train()
-    dl_iter = iter(dataloader)
+    dl_iter = [iter(dataloader)]  # a list, so next_batch can start a new pass
     recent_losses = []
     t_start = time.perf_counter()
 
-    for step in range(1, args.steps + 1):
-        try:
-            batch = next(dl_iter)
-        except StopIteration:
-            dl_iter = iter(dataloader)
-            batch = next(dl_iter)
+    learn_params = [p for p in policy.parameters() if p.requires_grad]
 
+    def next_batch():
+        try:
+            batch = next(dl_iter[0])
+        except StopIteration:
+            dl_iter[0] = iter(dataloader)
+            batch = next(dl_iter[0])
         # uint8 images → float32 [0, 1], converted on the GPU
         for k in list(batch.keys()):
             if "image" in k and batch[k].dtype == torch.uint8:
                 batch[k] = batch[k].to(device, non_blocking=True).to(torch.float32) / 255.0
+        return batch
 
+
+    def train_step(batch):
+        """One optimizer step on `batch` (the schedule and EMA are stepped by the caller)."""
+        source = batch.pop(SOURCE_KEY, None)
         batch = preprocessor(batch)
-
         optimizer.zero_grad(set_to_none=True)
-        # bf16 autocast needs no loss scaling (unlike fp16), so there is no GradScaler.
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
-            loss, output_dict = model(batch)
-        loss.backward()
+        if source is not None:
+            batch[SOURCE_KEY] = source
+            loss, output_dict = pcgrad_backward(model, batch, learn_params, use_autocast)
+        else:
+            # bf16 autocast needs no loss scaling (unlike fp16), so there is no GradScaler.
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+                loss, output_dict = model(batch)
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), args.grad_clip)
         optimizer.step()
+        return loss, output_dict
+
+    for step in range(1, args.steps + 1):
+        batch = next_batch()
+
+        loss, output_dict = train_step(batch)
         if scheduler is not None:
             scheduler.step()
         if ema is not None:
@@ -744,6 +775,15 @@ def train(args):
             save_ckpt(policy, optimizer, scheduler, step, output_dir, stats_json, plain, state_dims)
             if ema is not None:
                 ema.restore(policy.parameters())
+
+        if step in args.decay_at:
+            end = step + args.decay_steps
+            logger.info(f"step {step:6d}  decay branch to step {end}")
+            DecayBranch(policy, optimizer, args.decay_steps).run(
+                lambda: train_step(next_batch()),
+                lambda: save_ckpt(policy, optimizer, None, end, output_dir / "decayed", stats_json, plain, state_dims))
+            if use_wandb:
+                wandb.log({"decay/branch_end": end}, step=step)
 
     # ── push final checkpoint ─────────────────────────────────────────────────
     if args.hub_repo_id:
@@ -811,7 +851,17 @@ def parse_args():
     p.add_argument("--lora_rank", type=int, default=0,
                    help="Train only LoRA of this rank on the Multi-Task DiT's denoiser (0: off)")
     p.add_argument("--lora_alpha", type=float, default=None, help="LoRA alpha (default: the rank)")
-    p.add_argument("--lr", type=float, default=1e-4, help="Learning rate with --lora_rank")
+    p.add_argument("--lr", type=float, default=None,
+                   help="Peak learning rate (default: 1e-4 with --lora_rank, else the policy preset's)")
+    p.add_argument("--schedule", choices=["preset", "wsd"], default="preset",
+                   help="preset: the policy's own (DiT: cosine over --steps); wsd: warmup then constant, with "
+                        "--decay_at branches")
+    p.add_argument("--decay_at", type=int, nargs="*", default=[],
+                   help="With --schedule wsd: steps from which a --decay_steps linear decay to zero is branched off "
+                        "and saved under OUTPUT/decayed/checkpoints/STEP+DECAY_STEPS; the stable run goes on")
+    p.add_argument("--decay_steps", type=int, default=500, help="Length of each --decay_at branch")
+    p.add_argument("--pcgrad", action="store_true",
+                   help="PCGrad between the dataset's and the extra (--corrections_repo_id) frames' losses")
     p.add_argument("--corrections_repo_id", default=None,
                    help="Correction episodes recorded on the robot, trained beside the dataset")
     p.add_argument("--corrections_dir", default=None, help="Local root of the corrections dataset")
@@ -825,7 +875,18 @@ def parse_args():
                         "0-2 tcp.xyz, 3-8 R_tcp cols, 9 gripper, 10-16 joints (default: all 17)")
     p.add_argument("--corrections_val_episodes", type=int, nargs="*", default=[],
                    help="Correction episodes held out for validation (default: none, every one trains)")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.schedule == "wsd" and args.lora_rank:
+        p.error("--schedule wsd: full fine-tunes only, not with --lora_rank")
+    if args.decay_at and args.schedule != "wsd":
+        p.error("--decay_at needs --schedule wsd")
+    if args.decay_at and args.ema_power is not None:
+        p.error("--decay_at: the branches do not step the EMA")
+    if args.pcgrad and not args.corrections_repo_id:
+        p.error("--pcgrad needs an extra dataset (--corrections_repo_id)")
+    if args.pcgrad and (args.lora_rank or args.ema_power is not None or args.compile):
+        p.error("--pcgrad: full fine-tunes without --ema_power or --compile")
+    return args
 
 
 if __name__ == "__main__":
