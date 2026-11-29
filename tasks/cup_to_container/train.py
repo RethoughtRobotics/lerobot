@@ -382,7 +382,7 @@ def evaluate(model, policy, dataloader, preprocessor, device, use_autocast: bool
 
 
 def train(args):
-    set_seed(42)
+    set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -575,7 +575,7 @@ def train(args):
                         f"out the policy's {int(skip.sum())} frames in the {args.corrections_skip_before} s before "
                         f"each intervention ({int(np.asarray(columns['intervention']).sum())} intervention frames)")
         sampler = MixedSampler(sampler.indices, [len(train_dataset) + i for i in corr_indices],
-                               args.corrections_weight)
+                               args.corrections_weight, seed=args.seed)
     collate_fn = lerobot_collate_fn if train_dataset.meta.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         train_set,
@@ -850,6 +850,8 @@ def parse_args():
                    help="Training frames per data source scored every --val_freq steps (0: off)")
     p.add_argument("--val_episodes", type=int, nargs="*", default=[],
                    help="Episodes held out for validation loss (default: none, every episode trains)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="Seed of the weights' init, the sampling order and the noise; a run's replicates differ only here")
     p.add_argument("--train_episodes", type=int, default=None,
                    help="Train on only the first N non-validation episodes (default: all of them)")
     p.add_argument("--init_from", default=None,
