@@ -218,20 +218,27 @@ class CorrectionFrames(torch.utils.data.Dataset):
 
 class MixedSampler(torch.utils.data.Sampler):
     """The training frames once and the correction frames `weight` times per pass, shuffled anew each
-    pass. `extra` indexes the concatenated dataset (already offset past the training frames)."""
+    pass. `extra` indexes the concatenated dataset (already offset past the training frames). A fractional
+    weight adds that fraction of the correction frames, drawn anew each pass without replacement, so the
+    correction share of a pass is extra * weight / (base + extra * weight) for any weight > 0."""
 
-    def __init__(self, base: list[int], extra: list[int], weight: int, seed: int = 42):
-        self.indices = list(base) + list(extra) * weight
+    def __init__(self, base: list[int], extra: list[int], weight: float, seed: int = 42):
+        whole = int(weight)
+        self.indices = list(base) + list(extra) * whole
+        self.extra, self.part = list(extra), round((weight - whole) * len(extra))
         self.seed, self.epoch = seed, 0
 
     def __len__(self) -> int:
-        return len(self.indices)
+        return len(self.indices) + self.part
 
     def __iter__(self):
         g = torch.Generator().manual_seed(self.seed + self.epoch)
         self.epoch += 1
-        for i in torch.randperm(len(self.indices), generator=g).tolist():
-            yield self.indices[i]
+        indices = self.indices
+        if self.part:
+            indices = indices + [self.extra[i] for i in torch.randperm(len(self.extra), generator=g)[:self.part].tolist()]
+        for i in torch.randperm(len(indices), generator=g).tolist():
+            yield indices[i]
 
 
 def frames_before_interventions(intervention, episode, n_before: int) -> np.ndarray:
@@ -881,7 +888,7 @@ def parse_args():
     p.add_argument("--corrections_skip_before", type=float, default=0.0,
                    help="Seconds of the policy's own frames before each intervention left out of training (needs an "
                         "'intervention' column; 0: off)")
-    p.add_argument("--corrections_weight", type=int, default=1,
+    p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
     p.add_argument("--state_dims", default=None,
                    help="Keep only these of the 17 state dims, e.g. '0-9' (TCP pose + gripper) or '9' (gripper); "
