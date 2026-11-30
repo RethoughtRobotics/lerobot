@@ -701,6 +701,36 @@ def train(args):
         return batch
 
 
+    if args.fisher_out:
+        # Diagonal empirical Fisher of the training loss on this data at the loaded weights: the mean squared
+        # gradient per parameter over --fisher_batches batches, no optimizer step. Small batches keep it close
+        # to the per-sample Fisher. sum(F * (theta_new - theta)^2) / 2 then estimates how much an update to
+        # theta_new raises this data's loss (the EWC penalty, Kirkpatrick et al. 2017).
+        from safetensors.torch import save_file
+
+        policy.eval()  # no dropout: the gradient of the loss itself
+        named = [(n, p) for n, p in policy.named_parameters() if p.requires_grad]
+        fisher = {n: torch.zeros_like(p, dtype=torch.float32) for n, p in named}
+        total = 0.0
+        for _ in range(args.fisher_batches):
+            batch = next_batch()
+            batch.pop(SOURCE_KEY, None)
+            batch = preprocessor(batch)
+            policy.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+                loss, _ = model(batch)
+            loss.backward()
+            total += loss.item()
+            for n, p in named:
+                if p.grad is not None:
+                    fisher[n] += p.grad.detach().float() ** 2
+        fisher = {n: (f / args.fisher_batches).cpu().contiguous() for n, f in fisher.items()}
+        Path(args.fisher_out).parent.mkdir(parents=True, exist_ok=True)
+        save_file(fisher, args.fisher_out)
+        logger.info(f"Fisher over {args.fisher_batches} batches of {args.batch_size} (mean loss "
+                    f"{total / args.fisher_batches:.4f}) -> {args.fisher_out}")
+        return
+
     def train_step(batch):
         """One optimizer step on `batch` (the schedule and EMA are stepped by the caller)."""
         source = batch.pop(SOURCE_KEY, None)
@@ -876,6 +906,10 @@ def parse_args():
                    help="With --schedule wsd: steps from which a --decay_steps linear decay to zero is branched off "
                         "and saved under OUTPUT/decayed/checkpoints/STEP+DECAY_STEPS; the stable run goes on")
     p.add_argument("--decay_steps", type=int, default=500, help="Length of each --decay_at branch")
+    p.add_argument("--fisher_out", default=None,
+                   help="Instead of training: save the diagonal empirical Fisher of the loss on this data at the "
+                        "loaded weights (safetensors, one tensor per parameter) and exit")
+    p.add_argument("--fisher_batches", type=int, default=256, help="--fisher_out: batches averaged")
     p.add_argument("--decay_frac", type=float, default=None,
                    help="Instead of --decay_steps: each branch this fraction of its start step long (0.1: a "
                         "cooldown of 10%% of the training before it, which matches cosine; Hagele et al. 2024, "
