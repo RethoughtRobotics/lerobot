@@ -541,8 +541,8 @@ def train(args):
             # The preset's param groups and their lr ratios are kept; only the schedule changes.
             warmup = args.warmup_steps if args.warmup_steps is not None else 0
             scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(warmup))
-            logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {args.decay_steps} "
-                        f"steps at {args.decay_at}")
+            branch = f"{args.decay_frac:.0%} of their step" if args.decay_frac else f"{args.decay_steps} steps"
+            logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {branch} at {args.decay_at}")
 
     # ── sampler & dataloader ──────────────────────────────────────────────────
     ep_meta = base_train.meta.episodes
@@ -783,9 +783,10 @@ def train(args):
                 ema.restore(policy.parameters())
 
         if step in args.decay_at:
-            end = step + args.decay_steps
+            length = round(args.decay_frac * step) if args.decay_frac else args.decay_steps
+            end = step + length
             logger.info(f"step {step:6d}  decay branch to step {end}")
-            DecayBranch(policy, optimizer, args.decay_steps).run(
+            DecayBranch(policy, optimizer, length).run(
                 lambda: train_step(next_batch()),
                 lambda: save_ckpt(policy, optimizer, None, end, output_dir / "decayed", stats_json, plain, state_dims))
             if use_wandb:
@@ -868,6 +869,10 @@ def parse_args():
                    help="With --schedule wsd: steps from which a --decay_steps linear decay to zero is branched off "
                         "and saved under OUTPUT/decayed/checkpoints/STEP+DECAY_STEPS; the stable run goes on")
     p.add_argument("--decay_steps", type=int, default=500, help="Length of each --decay_at branch")
+    p.add_argument("--decay_frac", type=float, default=None,
+                   help="Instead of --decay_steps: each branch this fraction of its start step long (0.1: a "
+                        "cooldown of 10%% of the training before it, which matches cosine; Hagele et al. 2024, "
+                        "arXiv 2405.18392)")
     p.add_argument("--pcgrad", action="store_true",
                    help="PCGrad between the dataset's and the extra (--corrections_repo_id) frames' losses")
     p.add_argument("--corrections_repo_id", default=None,
@@ -886,6 +891,8 @@ def parse_args():
     args = p.parse_args()
     if args.schedule == "wsd" and args.lora_rank:
         p.error("--schedule wsd: full fine-tunes only, not with --lora_rank")
+    if args.decay_frac is not None and not 0 < args.decay_frac < 1:
+        p.error("--decay_frac must be in (0, 1)")
     if args.decay_at and args.schedule != "wsd":
         p.error("--decay_at needs --schedule wsd")
     if args.decay_at and args.ema_power is not None:
