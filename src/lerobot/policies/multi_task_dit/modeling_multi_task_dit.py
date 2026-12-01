@@ -210,6 +210,31 @@ class MultiTaskDiTPolicy(PreTrainedPolicy):
 # -- Observation Encoders --
 
 
+class ResizeWithPad(nn.Module):
+    """Scale images (..., c, h, w) to fit `size` with their aspect ratio kept, then pad the rest, centred.
+
+    Stretching a 640x360 frame to a square changes the shapes the encoder sees; ABC-DiT pads instead
+    (Allshire et al. 2026, abc_minimal/preprocess.py). The pad is 0, the dataset's mean colour once
+    normalized, where ABC pads black before normalizing.
+    """
+
+    def __init__(self, size: tuple[int, int]):
+        super().__init__()
+        self.size = tuple(size)
+
+    def forward(self, images: Tensor) -> Tensor:
+        th, tw = self.size
+        h, w = images.shape[-2:]
+        scale = min(th / h, tw / w)
+        nh, nw = max(1, round(h * scale)), max(1, round(w * scale))
+        lead = images.shape[:-3]
+        x = images.reshape(-1, *images.shape[-3:])
+        x = torch.nn.functional.interpolate(x, size=(nh, nw), mode="bilinear", align_corners=False, antialias=True)
+        top, left = (th - nh) // 2, (tw - nw) // 2
+        x = torch.nn.functional.pad(x, (left, tw - nw - left, top, th - nh - top))
+        return x.reshape(*lead, *x.shape[-3:])
+
+
 class CLIPTextEncoder(nn.Module):
     """CLIP text encoder with frozen weights and a learnable projection layer.
 
@@ -282,6 +307,21 @@ class ObservationEncoder(nn.Module):
 
         self._setup_vector_output()
 
+        if config.vision_cross_attention:
+            if not config.image_features:
+                raise ValueError("vision_cross_attention requires image features.")
+            encoder = self.vision_encoder or next(iter(self.vision_encoders))
+            hidden = config.hidden_dim
+            self.vision_token_proj = nn.Linear(encoder.embed_dim, hidden)
+            # The encoder's own position encoding tells patches within an image apart. These tell apart what
+            # flattening would otherwise mix: which camera, and which observation step.
+            self.vision_step_embedding = nn.Parameter(
+                torch.empty(config.n_obs_steps, 1, 1, hidden).normal_(std=0.02)
+            )
+            self.vision_camera_embedding = nn.Parameter(
+                torch.empty(self.num_cameras, 1, hidden).normal_(std=0.02)
+            )
+
     def _apply_preprocessing(self, images: Tensor) -> Tensor:
         if self.do_resize:
             images = self.resize(images)
@@ -307,11 +347,14 @@ class ObservationEncoder(nn.Module):
     def _setup_preprocessing(self, config):
         if config.image_resize_shape is not None:
             self.do_resize = True
-            self.resize = torchvision.transforms.Resize(
-                size=config.image_resize_shape,
-                interpolation=torchvision.transforms.InterpolationMode.BILINEAR,
-                antialias=True,
-            )
+            if config.image_resize_pad:
+                self.resize = ResizeWithPad(config.image_resize_shape)
+            else:
+                self.resize = torchvision.transforms.Resize(
+                    size=config.image_resize_shape,
+                    interpolation=torchvision.transforms.InterpolationMode.BILINEAR,
+                    antialias=True,
+                )
         else:
             self.do_resize = False
 
@@ -340,10 +383,17 @@ class ObservationEncoder(nn.Module):
 
         self.conditioning_dim = total_dim * self.config.n_obs_steps
 
+    def _vision_token_sequence(self, tokens: Tensor) -> Tensor:
+        """Project vision tokens (b, s, n, t, d) into one sequence (b, s*n*t, hidden_dim)."""
+        tokens = self.vision_token_proj(tokens) + self.vision_step_embedding + self.vision_camera_embedding
+        return tokens.flatten(start_dim=1, end_dim=3)
+
     def encode(self, batch: dict) -> Tensor:
-        """Encode observations to vector format."""
+        """Encode observations to vector format, followed by the vision tokens with vision_cross_attention."""
         batch_size, n_obs_steps = batch[OBS_STATE].shape[:2]
         conditioning_feats = []
+        vision_tokens = None
+        token_layer = self.config.vision_token_layer if self.config.vision_cross_attention else None
 
         conditioning_feats.append(batch[OBS_STATE])
 
@@ -356,27 +406,44 @@ class ObservationEncoder(nn.Module):
             images = self._apply_camera_dropout(images)
 
             if self.config.use_separate_rgb_encoder_per_camera:
-                camera_features = []
+                camera_features, camera_tokens = [], []
                 for cam_idx in range(self.num_cameras):
                     cam_images = images[:, :, cam_idx]
                     cam_images_flat = einops.rearrange(cam_images, "b s c h w -> (b s) c h w")
                     cam_images_flat = self._apply_preprocessing(cam_images_flat)
-                    cam_features = self.vision_encoders[cam_idx](cam_images_flat)
+                    cam_features, cam_tokens = self.vision_encoders[cam_idx](cam_images_flat, token_layer)
                     cam_visual_features = cam_features.flatten(start_dim=1)
                     cam_features_reshaped = einops.rearrange(
                         cam_visual_features, "(b s) f -> b s f", b=batch_size, s=n_obs_steps
                     )
                     camera_features.append(cam_features_reshaped)
+                    if cam_tokens is not None:
+                        camera_tokens.append(
+                            einops.rearrange(cam_tokens, "(b s) t d -> b s t d", b=batch_size, s=n_obs_steps)
+                        )
                 img_features = torch.cat(camera_features, dim=-1)
+                if camera_tokens:
+                    vision_tokens = self._vision_token_sequence(torch.stack(camera_tokens, dim=2))
                 conditioning_feats.append(img_features)
             else:
                 images_flat = einops.rearrange(images, "b s n c h w -> (b s n) c h w")
                 images_flat = self._apply_preprocessing(images_flat)
-                visual_features = self.vision_encoder(images_flat).flatten(start_dim=1)
+                visual_features, tokens = self.vision_encoder(images_flat, token_layer)
+                visual_features = visual_features.flatten(start_dim=1)
                 img_features = einops.rearrange(
                     visual_features, "(b s n) f -> b s (n f)", b=batch_size, s=n_obs_steps, n=self.num_cameras
                 )
                 conditioning_feats.append(img_features)
+                if tokens is not None:
+                    vision_tokens = self._vision_token_sequence(
+                        einops.rearrange(
+                            tokens,
+                            "(b s n) t d -> b s n t d",
+                            b=batch_size,
+                            s=n_obs_steps,
+                            n=self.num_cameras,
+                        )
+                    )
 
         if self.text_encoder is not None and OBS_LANGUAGE_TOKENS in batch:
             input_ids = batch[OBS_LANGUAGE_TOKENS]  # [batch_size, seq_length]
@@ -387,8 +454,12 @@ class ObservationEncoder(nn.Module):
             text_features = text_features.unsqueeze(1).expand(-1, n_obs_steps, -1)
             conditioning_feats.append(text_features)
 
-        combined_features = torch.cat(conditioning_feats, dim=-1)
-        return combined_features.flatten(start_dim=1)
+        combined_features = torch.cat(conditioning_feats, dim=-1).flatten(start_dim=1)
+        if vision_tokens is not None:
+            # Flattened onto the vector, the tokens follow every caller's slicing, repeating and
+            # batching of the conditioning; the denoiser splits them off again.
+            combined_features = torch.cat([combined_features, vision_tokens.flatten(start_dim=1)], dim=-1)
+        return combined_features
 
 
 # -- Transformer Components --
@@ -501,8 +572,51 @@ class RoPEAttention(nn.Module):
         return self.out_proj(attn_out)
 
 
+class VisionCrossAttention(nn.Module):
+    """Multi-head cross-attention from the action tokens to the vision tokens.
+
+    The output projection starts at zero, as AdaLN-Zero does for each block (Peebles and Xie, DiT, 2023),
+    so the layer adds nothing until training opens it.
+    """
+
+    def __init__(self, hidden_size: int, num_heads: int, dropout: float = 0.0):
+        super().__init__()
+        assert hidden_size % num_heads == 0, "hidden_size must be divisible by num_heads"
+
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.dropout = dropout
+
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=True)
+        self.kv_proj = nn.Linear(hidden_size, 2 * hidden_size, bias=True)
+        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=True)
+        nn.init.constant_(self.out_proj.weight, 0)
+        nn.init.constant_(self.out_proj.bias, 0)
+
+    def keys_values(self, tokens: Tensor) -> tuple[Tensor, Tensor]:
+        """Keys and values (b, heads, tokens, head_dim) of the vision tokens (b, tokens, hidden_size)."""
+        b, n, _ = tokens.shape
+        keys, values = (
+            self.kv_proj(tokens).reshape(b, n, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        )
+        return keys, values
+
+    def forward(self, x: Tensor, keys: Tensor, values: Tensor) -> Tensor:
+        b, t, _ = x.shape
+        queries = self.q_proj(x).reshape(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+        attn_out = F.scaled_dot_product_attention(
+            queries, keys, values, dropout_p=self.dropout if self.training else 0.0
+        )
+        return self.out_proj(attn_out.transpose(1, 2).reshape(b, t, self.hidden_size))
+
+
 class TransformerBlock(nn.Module):
-    """DiT-style transformer block with AdaLN-Zero."""
+    """DiT-style transformer block with AdaLN-Zero.
+
+    With `cross_attention`, an unmodulated cross-attention layer sits between self-attention and the MLP,
+    the block layout of PixArt-alpha (Chen et al., 2023).
+    """
 
     def __init__(
         self,
@@ -513,6 +627,7 @@ class TransformerBlock(nn.Module):
         use_rope: bool = False,
         max_seq_len: int = 512,
         rope_base: float = 10000.0,
+        cross_attention: bool = False,
     ):
         super().__init__()
         self.use_rope = use_rope
@@ -533,6 +648,10 @@ class TransformerBlock(nn.Module):
         self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
 
+        if cross_attention:
+            self.norm_cross = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+            self.cross_attn = VisionCrossAttention(hidden_size, num_heads, dropout)
+
         self.mlp = nn.Sequential(
             nn.Linear(hidden_size, hidden_size * 4),
             nn.GELU(approximate="tanh"),
@@ -541,7 +660,7 @@ class TransformerBlock(nn.Module):
 
         self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(num_features, 6 * hidden_size, bias=True))
 
-    def forward(self, x: Tensor, features: Tensor) -> Tensor:
+    def forward(self, x: Tensor, features: Tensor, vision_kv: tuple[Tensor, Tensor] | None = None) -> Tensor:
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(
             features
         ).chunk(6, dim=1)
@@ -554,6 +673,9 @@ class TransformerBlock(nn.Module):
             attn_out, _ = self.multihead_attn(attn_input, attn_input, attn_input)
 
         x = x + gate_msa.unsqueeze(1) * attn_out
+
+        if vision_kv is not None:
+            x = x + self.cross_attn(self.norm_cross(x), *vision_kv)
 
         mlp_input = modulate(self.norm2(x), shift_mlp.unsqueeze(1), scale_mlp.unsqueeze(1))
         mlp_out = self.mlp(mlp_input)
@@ -577,6 +699,8 @@ class DiffusionTransformer(nn.Module):
         self.num_heads = config.num_heads
         self.dropout = config.dropout
         self.use_rope = config.use_rope
+        self.vision_cross_attention = config.vision_cross_attention
+        self._kv_conditioning = self._kv_cache = None
 
         self.timestep_embed_dim = config.timestep_embed_dim
         self.time_mlp = nn.Sequential(
@@ -607,6 +731,7 @@ class DiffusionTransformer(nn.Module):
                     use_rope=self.use_rope,
                     max_seq_len=self.horizon,
                     rope_base=config.rope_base,
+                    cross_attention=self.vision_cross_attention,
                 )
                 for _ in range(self.num_layers)
             ]
@@ -620,8 +745,35 @@ class DiffusionTransformer(nn.Module):
             nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
             nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
 
+    def _vision_keys_values(self, conditioning_vec: Tensor) -> list[tuple[Tensor, Tensor]]:
+        """Each block's keys and values of the vision tokens that follow the conditioning vector.
+
+        Only the action queries change between the denoising steps of a plan, and projecting the
+        tokens costs far more than the attention itself (about hidden_size / horizon times), so outside
+        training the steps of a plan, which share one conditioning tensor, share these too.
+        """
+        if not torch.is_grad_enabled() and conditioning_vec is self._kv_conditioning:
+            return self._kv_cache
+        tokens = conditioning_vec[:, self.conditioning_dim :]
+        n_tokens, remainder = divmod(tokens.shape[1], self.hidden_size)
+        if n_tokens == 0 or remainder:
+            raise ValueError(
+                f"vision_cross_attention needs {self.hidden_size}-wide tokens after the {self.conditioning_dim}-D "
+                f"conditioning vector, got {conditioning_vec.shape[1]} values in all."
+            )
+        tokens = tokens.reshape(len(tokens), n_tokens, self.hidden_size)
+        keys_values = [block.cross_attn.keys_values(tokens) for block in self.transformer_blocks]
+        cached = not torch.is_grad_enabled()
+        self._kv_conditioning, self._kv_cache = (conditioning_vec, keys_values) if cached else (None, None)
+        return keys_values
+
     def forward(self, x: Tensor, timestep: Tensor, conditioning_vec: Tensor) -> Tensor:
         _, seq_len, _ = x.shape
+
+        vision_kv = [None] * self.num_layers
+        if self.vision_cross_attention:
+            vision_kv = self._vision_keys_values(conditioning_vec)
+            conditioning_vec = conditioning_vec[:, : self.conditioning_dim]
 
         timestep_features = self.time_mlp(timestep)
         cond_features = torch.cat([timestep_features, conditioning_vec], dim=-1)
@@ -631,8 +783,8 @@ class DiffusionTransformer(nn.Module):
         if self.pos_embedding is not None:
             hidden_seq = hidden_seq + self.pos_embedding[:, :seq_len, :]
 
-        for block in self.transformer_blocks:
-            hidden_seq = block(hidden_seq, cond_features)
+        for block, kv in zip(self.transformer_blocks, vision_kv, strict=True):
+            hidden_seq = block(hidden_seq, cond_features, kv)
 
         return self.output_proj(hidden_seq)
 

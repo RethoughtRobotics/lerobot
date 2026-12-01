@@ -40,12 +40,14 @@ from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig
+from lerobot.policies.multi_task_dit.vision_encoders import pixel_stats
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.vita.configuration_vita import VitaConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.random_utils import set_seed
 
+from augment import ABCAugment, Augmented
 from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
@@ -407,6 +409,9 @@ def train(args):
                 f"validation {val_episodes or 'none'}")
 
     # ── stats ─────────────────────────────────────────────────────────────────
+    if args.init_from and (args.vision_encoder_type or args.vision_encoder_name or args.image_resize_pad
+                           or args.image_stats != "dataset"):
+        raise SystemExit("--vision_encoder_*, --image_resize_pad, --image_stats with --init_from: the checkpoint's are kept")
     if args.init_from:
         # The checkpoint's own config and stats: new stats would shift what its inputs mean.
         from lerobot.configs.policies import PreTrainedConfig
@@ -421,6 +426,23 @@ def train(args):
     else:
         chunk_size = args.chunk_size or DEFAULT_CHUNK_SIZE[args.policy_type]
         policy_cfg = build_policy_config(args.policy_type, chunk_size)
+        if args.vision_cross_attention:
+            if args.policy_type != "multi_task_dit":
+                raise SystemExit("--vision_cross_attention: Multi-Task DiT only")
+            policy_cfg.vision_cross_attention = True
+            policy_cfg.vision_token_layer = args.vision_token_layer
+        if args.vision_encoder_type or args.vision_encoder_name or args.image_resize_pad:
+            if args.policy_type != "multi_task_dit":
+                raise SystemExit("--vision_encoder_type, --vision_encoder_name, --image_resize_pad: Multi-Task DiT only")
+            if args.vision_encoder_type:
+                policy_cfg.vision_encoder_type = args.vision_encoder_type
+            if args.vision_encoder_name:
+                policy_cfg.vision_encoder_name = args.vision_encoder_name
+            if args.image_resize_pad:
+                # Keep each camera's aspect ratio and pad to the encoder's square input (ABC-DiT), no crop.
+                policy_cfg.image_resize_pad = True
+                policy_cfg.image_resize_shape = (224, 224)
+                policy_cfg.image_crop_shape = None
         action_offsets = list(policy_cfg.action_delta_indices)
         # TCP-relative action stats depend on the horizon (later steps drift further from the
         # current pose) and on where the window starts, so the cache is keyed by both.
@@ -445,6 +467,14 @@ def train(args):
         # The cache holds the full 17-D stats; only the state's are cut, the action's stay as computed.
         stats_json = select_state_stats(stats_json, state_dims)
         logger.info(f"State dims kept: {state_dims} of 17")
+    if args.image_stats == "encoder":
+        # Normalize images as the encoder was pretrained (ABC-DiT), not by this dataset's colours. The stats
+        # are saved with every checkpoint, so inference normalizes the same way.
+        mean, std = pixel_stats(policy_cfg.vision_encoder_type)
+        stats_json = dict(stats_json)
+        for key in [k for k in stats_json if k.startswith("observation.images.")]:
+            stats_json[key] = {**stats_json[key], "mean": [[[m]] for m in mean], "std": [[[s]] for s in std]}
+        logger.info(f"Image normalization: {policy_cfg.vision_encoder_type} pretraining stats {mean} {std}")
     tensor_stats = _json_stats_to_tensors(stats_json, device)
 
     # ── dataset ───────────────────────────────────────────────────────────────
@@ -500,6 +530,11 @@ def train(args):
             train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
     else:
         train_set = train_dataset
+    if args.augment == "abc":
+        augment = ABCAugment(list(train_dataset.meta.camera_keys), geometric=args.augment_geometric)
+        train_set = Augmented(train_set, augment)
+        logger.info(f"Augmentation: ABC colour jitter on {augment.cameras}, rotation and crop on "
+                    f"{sorted(augment.geometric) or 'none'}")
 
     # ── policy ────────────────────────────────────────────────────────────────
     logger.info(f"Creating {args.policy_type} policy")
@@ -540,6 +575,15 @@ def train(args):
                 raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
             policy.config.scheduler_warmup_steps = args.warmup_steps
             logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
+        for flag, field, value in (("--vision_lr_multiplier", "vision_encoder_lr_multiplier", args.vision_lr_multiplier),
+                                   ("--weight_decay", "optimizer_weight_decay", args.weight_decay),
+                                   ("--adam_betas", "optimizer_betas", tuple(args.adam_betas) if args.adam_betas else None)):
+            if value is None:
+                continue
+            if not hasattr(policy.config, field):
+                raise SystemExit(f"{flag}: {args.policy_type} has no {field}")
+            setattr(policy.config, field, value)
+            logger.info(f"{field}: {value}")
         if args.lr is not None:
             if not hasattr(policy.config, "optimizer_lr"):
                 raise SystemExit(f"--lr: {args.policy_type} has no optimizer_lr")
@@ -562,7 +606,7 @@ def train(args):
         episode_indices_to_use=train_episodes,
         drop_n_last_frames=getattr(policy_cfg, "drop_n_last_frames", 0),
         shuffle=True,
-        seed=42,
+        seed=args.seed,
         # Episode-filtered datasets are indexed relatively (0..len-1), not by absolute frame index.
         absolute_to_relative_idx=base_train.absolute_to_relative_idx,
     )
@@ -916,6 +960,26 @@ def parse_args():
                    help="Seed of the weights' init, the sampling order and the noise; a run's replicates differ only here")
     p.add_argument("--train_episodes", type=int, default=None,
                    help="Train on only the first N non-validation episodes (default: all of them)")
+    p.add_argument("--vision_encoder_type", default=None,
+                   help="Multi-Task DiT vision encoder: a vision_encoders.VISION_ENCODERS key (clip, hf_vit)")
+    p.add_argument("--vision_encoder_name", default=None,
+                   help="Its Hugging Face model, e.g. facebook/dinov3-vitb16-pretrain-lvd1689m with hf_vit")
+    p.add_argument("--vision_lr_multiplier", type=float, default=None,
+                   help="Vision encoder lr as a fraction of --lr (config default 0.1; ABC-DiT trains it at 1.0)")
+    p.add_argument("--image_resize_pad", action="store_true",
+                   help="Resize each camera to 224 keeping its aspect ratio and pad (ABC-DiT), not stretch and crop")
+    p.add_argument("--image_stats", choices=["dataset", "encoder"], default="dataset",
+                   help="Normalize images by this dataset's colour stats, or by the encoder's pretraining stats")
+    p.add_argument("--augment", choices=["none", "abc"], default="none",
+                   help="abc: ABC-DiT's colour jitter on every camera during training")
+    p.add_argument("--augment_geometric", nargs="*", default=[],
+                   help="With --augment abc: cameras also rotated +-5 degrees and cropped to 95%% (ABC: the scene camera)")
+    p.add_argument("--weight_decay", type=float, default=None, help="AdamW weight decay (ABC-DiT: 0.01)")
+    p.add_argument("--adam_betas", type=float, nargs=2, default=None, help="AdamW betas (ABC-DiT: 0.9 0.95)")
+    p.add_argument("--vision_cross_attention", action="store_true",
+                   help="Multi-Task DiT: cross-attend from the actions to every vision encoder token")
+    p.add_argument("--vision_token_layer", type=int, default=-1,
+                   help="Vision encoder hidden layer of those tokens: -1 last, -2 penultimate")
     p.add_argument("--init_from", default=None,
                    help="A trained checkpoint (pretrained_model dir) to fine-tune: its config and stats are kept")
     p.add_argument("--lora_rank", type=int, default=0,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
 from torch import Tensor, nn
 
 from lerobot.utils.import_utils import _transformers_available
@@ -27,10 +28,17 @@ else:
     CLIPVisionModel = None
 
 
+# Per-channel RGB mean and std each backbone was pretrained with, for image_stats "encoder"
+# (ABC-DiT normalizes this way, abc_minimal/preprocess.py NORM_PRESETS).
+CLIP_STATS = ((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711))
+IMAGENET_STATS = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+
+
 class CLSVisionEncoder(nn.Module):
     """A pretrained vision transformer reduced to its CLS token, as (B, D, 1, 1)."""
 
     num_non_spatial_tokens = 1
+    pixel_stats: tuple[tuple[float, ...], tuple[float, ...]] = IMAGENET_STATS
 
     def __init__(self, model_name: str):
         super().__init__()
@@ -42,9 +50,19 @@ class CLSVisionEncoder(nn.Module):
     def load(model_name: str) -> nn.Module:
         raise NotImplementedError
 
-    def forward(self, x: Tensor) -> Tensor:
-        cls_token = self.model(pixel_values=x, output_hidden_states=False).last_hidden_state[:, 0]
-        return cls_token.reshape(cls_token.shape[0], self.embed_dim, 1, 1)
+    # Tokens between the CLS token and the patches that carry no image location (DINOv3's registers).
+    num_register_tokens = 0
+
+    def forward(self, x: Tensor, token_layer: int | None = None) -> tuple[Tensor, Tensor | None]:
+        """The CLS feature (b, d, 1, 1) and, with `token_layer`, that hidden layer's CLS and patch tokens
+        (b, t, d), for vision_cross_attention."""
+        outputs = self.model(pixel_values=x, output_hidden_states=token_layer is not None)
+        cls_token = outputs.last_hidden_state[:, 0]
+        tokens = None
+        if token_layer is not None:
+            hidden = outputs.hidden_states[token_layer]
+            tokens = torch.cat([hidden[:, :1], hidden[:, 1 + self.num_register_tokens :]], dim=1)
+        return cls_token.reshape(cls_token.shape[0], self.embed_dim, 1, 1), tokens
 
     def get_output_shape(self) -> tuple:
         return (self.embed_dim, 1, 1)
@@ -53,13 +71,19 @@ class CLSVisionEncoder(nn.Module):
 class CLIPVisionEncoder(CLSVisionEncoder):
     """CLIP's vision tower."""
 
+    pixel_stats = CLIP_STATS
+
     @staticmethod
     def load(model_name: str) -> nn.Module:
         return CLIPVisionModel.from_pretrained(model_name)
 
 
 class HFViTEncoder(CLSVisionEncoder):
-    """Any Hugging Face ViT with a leading CLS token (DINOv2, DINOv3)."""
+    """Any Hugging Face ViT with a leading CLS token (DINOv2, DINOv3: both pretrained on ImageNet statistics)."""
+
+    def __init__(self, model_name: str):
+        super().__init__(model_name)
+        self.num_register_tokens = getattr(self.model.config, "num_register_tokens", 0)
 
     @staticmethod
     def load(model_name: str) -> nn.Module:
@@ -76,3 +100,10 @@ def make_vision_encoder(encoder_type: str, model_name: str) -> CLSVisionEncoder:
     if encoder_type not in VISION_ENCODERS:
         raise ValueError(f"vision_encoder_type {encoder_type!r}: one of {sorted(VISION_ENCODERS)}")
     return VISION_ENCODERS[encoder_type](model_name)
+
+
+def pixel_stats(encoder_type: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """(mean, std) per RGB channel that `encoder_type`'s backbone was pretrained with."""
+    if encoder_type not in VISION_ENCODERS:
+        raise ValueError(f"vision_encoder_type {encoder_type!r}: one of {sorted(VISION_ENCODERS)}")
+    return VISION_ENCODERS[encoder_type].pixel_stats

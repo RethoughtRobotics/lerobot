@@ -38,6 +38,7 @@ pytestmark = pytest.mark.skipif(
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.policies.multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig
 from lerobot.policies.multi_task_dit.modeling_multi_task_dit import MultiTaskDiTPolicy
+from lerobot.policies.multi_task_dit.vision_encoders import CLIPVisionEncoder
 from lerobot.policies.multi_task_dit.processor_multi_task_dit import (
     make_multi_task_dit_pre_post_processors,
 )
@@ -95,6 +96,7 @@ def create_config(
     with_visual: bool = True,
     height: int = 224,
     width: int = 224,
+    **overrides,
 ) -> MultiTaskDiTConfig:
     """Create a MultiTaskDiT config for testing.
 
@@ -107,6 +109,7 @@ def create_config(
         with_visual: Whether to include visual input (default: True)
         height: Image height (only used if with_visual=True)
         width: Image width (only used if with_visual=True)
+        overrides: Further MultiTaskDiTConfig fields
     """
     input_features = {OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(state_dim,))}
 
@@ -125,6 +128,7 @@ def create_config(
         hidden_dim=128,
         num_layers=2,
         num_heads=4,
+        **overrides,
     )
 
     config.validate_features()
@@ -619,3 +623,154 @@ def test_multi_task_dit_policy_get_optim_params():
     assert "lr" in param_groups[1]
     expected_lr = config.optimizer_lr * config.vision_encoder_lr_multiplier
     assert param_groups[1]["lr"] == expected_lr
+
+
+def test_clip_vision_encoder_tokens():
+    """Asking for tokens leaves the CLS output unchanged and returns CLS plus 196 patches per image."""
+    encoder = CLIPVisionEncoder("openai/clip-vit-base-patch16").eval()
+    images = torch.rand(2, 3, 224, 224)
+    with torch.no_grad():
+        cls_only, no_tokens = encoder(images)
+        cls, last = encoder(images, -1)
+        _, penultimate = encoder(images, -2)
+
+    assert no_tokens is None
+    assert torch.equal(cls, cls_only)
+    assert last.shape == (2, 197, encoder.embed_dim)
+    assert torch.equal(last[:, 0], cls[..., 0, 0])
+    assert not torch.equal(last, penultimate)
+
+
+def test_vision_token_layer_counts_from_the_end():
+    with pytest.raises(ValueError, match="vision_token_layer"):
+        MultiTaskDiTConfig(vision_token_layer=0)
+
+
+@pytest.mark.parametrize("separate_encoders", [False, True])
+def test_vision_tokens_follow_the_conditioning_vector(separate_encoders: bool):
+    """197 tokens for each camera and observation step, after the unchanged vector: 788 with two cameras."""
+    config = create_config(vision_cross_attention=True, use_separate_rgb_encoder_per_camera=separate_encoders)
+    config.input_features[f"{OBS_IMAGES}.wrist"] = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 224, 224))
+    policy = MultiTaskDiTPolicy(config=config).eval()
+    batch = {OBS_STATE: torch.rand(3, 2, 10), OBS_IMAGES: torch.rand(3, 2, 2, 3, 224, 224)}
+    with torch.no_grad():
+        conditioning = policy.observation_encoder.encode(batch)
+
+    vector_dim = (10 + 2 * 768) * 2
+    assert conditioning.shape == (3, vector_dim + 788 * config.hidden_dim)
+
+
+def test_vision_token_layers_train_at_the_policy_rate():
+    """Only CLIP's own weights take the vision encoder's reduced learning rate."""
+    policy = MultiTaskDiTPolicy(config=create_config(vision_cross_attention=True))
+    vision_group = {id(p) for p in policy.get_optim_params()[1]["params"]}
+    encoder = policy.observation_encoder
+    assert id(encoder.vision_token_proj.weight) not in vision_group
+    assert id(encoder.vision_step_embedding) not in vision_group
+    assert id(encoder.vision_camera_embedding) not in vision_group
+
+
+def _denoiser_inputs(policy: MultiTaskDiTPolicy, n_tokens: int = 0) -> tuple[Tensor, Tensor, Tensor]:
+    """Noisy actions, timesteps and a conditioning vector followed by `n_tokens` tokens, batch 2."""
+    config, denoiser = policy.config, policy.noise_predictor
+    x = torch.randn(2, config.horizon, config.action_feature.shape[0])
+    conditioning = torch.randn(2, denoiser.conditioning_dim + n_tokens * config.hidden_dim)
+    return x, torch.tensor([3, 40]), conditioning
+
+
+def _opened_policy() -> MultiTaskDiTPolicy:
+    """A patch policy with nonzero weights, as after training, so that the tokens change its output."""
+    policy = MultiTaskDiTPolicy(config=create_config(vision_cross_attention=True))
+    for block in policy.noise_predictor.transformer_blocks:
+        torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.02)
+        torch.nn.init.normal_(block.cross_attn.out_proj.weight, std=0.02)
+    return policy.eval()
+
+
+def test_cross_attention_is_silent_at_init():
+    """With shared weights, a new patch policy computes exactly what the CLS policy computes."""
+    base = MultiTaskDiTPolicy(config=create_config()).eval()
+    for block in base.noise_predictor.transformer_blocks:
+        torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.02)
+    patches = MultiTaskDiTPolicy(config=create_config(vision_cross_attention=True)).eval()
+    missing, unexpected = patches.load_state_dict(base.state_dict(), strict=False)
+    assert not unexpected
+    assert all("cross_attn" in k or "vision_" in k for k in missing)
+
+    x, t, conditioning = _denoiser_inputs(base)
+    tokens = torch.randn(2, 5 * base.config.hidden_dim)
+    with torch.no_grad():
+        plain = base.noise_predictor(x, t, conditioning_vec=conditioning)
+        with_tokens = patches.noise_predictor(
+            x, t, conditioning_vec=torch.cat([conditioning, tokens], dim=-1)
+        )
+    assert torch.equal(plain, with_tokens)
+
+
+def test_tokens_reach_the_plan_once_cross_attention_opens():
+    policy = _opened_policy()
+    x, t, conditioning = _denoiser_inputs(policy, n_tokens=5)
+    other = conditioning.clone()
+    other[:, policy.noise_predictor.conditioning_dim :] += 1.0
+    with torch.no_grad():
+        first = policy.noise_predictor(x, t, conditioning_vec=conditioning)
+        second = policy.noise_predictor(x, t, conditioning_vec=other)
+    assert not torch.allclose(first, second)
+
+
+@pytest.mark.parametrize("n_values", [0, 7])
+def test_missing_vision_tokens_raise(n_values: int):
+    """A caller that drops the tokens stops with a clear error instead of planning without them."""
+    policy = _opened_policy()
+    x, t, conditioning = _denoiser_inputs(policy)
+    conditioning = torch.cat([conditioning, torch.zeros(2, n_values)], dim=-1)
+    with pytest.raises(ValueError, match="vision_cross_attention"):
+        policy.noise_predictor(x, t, conditioning_vec=conditioning)
+
+
+def test_cached_keys_and_values_give_the_uncached_result():
+    """Reusing keys and values within a plan changes nothing; a new plan or training recomputes them."""
+    policy = _opened_policy()
+    denoiser = policy.noise_predictor
+    x, t, conditioning = _denoiser_inputs(policy, n_tokens=5)
+    with torch.enable_grad():
+        uncached = denoiser(x, t, conditioning_vec=conditioning).detach()
+    assert denoiser._kv_cache is None
+
+    with torch.no_grad():
+        first = denoiser(x, t, conditioning_vec=conditioning)
+        kv = denoiser._kv_cache
+        second = denoiser(x, t, conditioning_vec=conditioning)
+        assert denoiser._kv_cache is kv
+        denoiser(x, t, conditioning_vec=conditioning.clone())
+        assert denoiser._kv_cache is not kv
+    assert torch.equal(first, uncached)
+    assert torch.equal(second, uncached)
+
+
+def test_cached_keys_and_values_never_reach_training():
+    """Gradients must reach the key and value projections, even right after sampling."""
+    policy = _opened_policy()
+    denoiser = policy.noise_predictor
+    x, t, conditioning = _denoiser_inputs(policy, n_tokens=5)
+    with torch.no_grad():
+        denoiser(x, t, conditioning_vec=conditioning)
+    denoiser(x, t, conditioning_vec=conditioning).sum().backward()
+    assert denoiser.transformer_blocks[0].cross_attn.kv_proj.weight.grad.abs().sum() > 0
+
+
+def test_cross_attention_sample_and_train_through_the_policy():
+    """A full training step and plan, with the preprocessing the policy normally gets."""
+    config = create_config(vision_cross_attention=True, vision_token_layer=-2, num_inference_steps=2)
+    policy = MultiTaskDiTPolicy(config=config).to(config.device)
+    preprocessor, _ = make_multi_task_dit_pre_post_processors(config=config, dataset_stats=None)
+    batch = preprocessor(create_train_batch())
+
+    loss, _ = policy.forward(batch)
+    loss.backward()
+    assert policy.noise_predictor.transformer_blocks[0].cross_attn.out_proj.weight.grad.abs().sum() > 0
+
+    policy.eval()
+    observation = preprocessor(create_observation_batch())
+    with torch.no_grad():
+        assert policy.select_action(observation).shape == (2, 10)
