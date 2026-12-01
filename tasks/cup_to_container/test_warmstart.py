@@ -85,6 +85,19 @@ def test_decay_branch_restores_the_stable_state():
     assert torch.equal(model.w, before) and opt.param_groups[0]["lr"] == 0.1  # the stable run is untouched
 
 
+def test_decay_branch_shapes_follow_the_paper():
+    """1-sqrt sits above linear through the branch and both reach zero (Hagele et al. 2024, Section 3.2)."""
+    model = torch.nn.Linear(1, 1)
+    lrs = {}
+    for shape in ("linear", "1-sqrt"):
+        opt = torch.optim.SGD(model.parameters(), lr=1.0)
+        seen = []
+        DecayBranch(model, opt, steps=4, shape=shape).run(lambda: seen.append(opt.param_groups[0]["lr"]), lambda: None)
+        lrs[shape] = seen
+    assert lrs["linear"] == [0.75, 0.5, 0.25, 0.0]
+    assert lrs["1-sqrt"] == [1 - 0.25**0.5, 1 - 0.5**0.5, 1 - 0.75**0.5, 0.0]
+
+
 def test_blend_ends_and_middle():
     from interpolate import blend
 

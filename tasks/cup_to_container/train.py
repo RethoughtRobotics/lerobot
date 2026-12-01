@@ -549,6 +549,7 @@ def train(args):
             warmup = args.warmup_steps if args.warmup_steps is not None else 0
             scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(warmup))
             branch = f"{args.decay_frac:.0%} of their step" if args.decay_frac else f"{args.decay_steps} steps"
+            branch += f", {args.decay_shape}"
             logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {branch} at {args.decay_at}")
 
     # ── sampler & dataloader ──────────────────────────────────────────────────
@@ -823,7 +824,7 @@ def train(args):
             length = round(args.decay_frac * step) if args.decay_frac else args.decay_steps
             end = step + length
             logger.info(f"step {step:6d}  decay branch to step {end}")
-            DecayBranch(policy, optimizer, length).run(
+            DecayBranch(policy, optimizer, length, args.decay_shape).run(
                 lambda: train_step(next_batch()),
                 lambda: save_ckpt(policy, optimizer, None, end, output_dir / "decayed", stats_json, plain, state_dims))
             if use_wandb:
@@ -906,6 +907,8 @@ def parse_args():
                    help="With --schedule wsd: steps from which a --decay_steps linear decay to zero is branched off "
                         "and saved under OUTPUT/decayed/checkpoints/STEP+DECAY_STEPS; the stable run goes on")
     p.add_argument("--decay_steps", type=int, default=500, help="Length of each --decay_at branch")
+    p.add_argument("--decay_shape", choices=["linear", "1-sqrt"], default="linear",
+                   help="Shape of each --decay_at branch: 1-sqrt beats linear (Hagele et al. 2024)")
     p.add_argument("--fisher_out", default=None,
                    help="Instead of training: save the diagonal empirical Fisher of the loss on this data at the "
                         "loaded weights (safetensors, one tensor per parameter) and exit")

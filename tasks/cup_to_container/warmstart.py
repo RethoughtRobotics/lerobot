@@ -11,6 +11,8 @@ PCGrad (Yu et al., NeurIPS 2020, arXiv 2001.06782): when the gradients of two lo
 product), each is projected onto the normal plane of the other before they are summed.
 """
 
+import math
+
 import torch
 
 SOURCE_KEY = "frame_source"  # 0: the base dataset, 1: the extra one
@@ -99,14 +101,19 @@ def pcgrad_backward(model, batch: dict, params: list, autocast: bool) -> tuple[t
 
 
 class DecayBranch:
-    """A linear decay to zero over `steps` steps from the current (stable) learning rates.
+    """A decay to zero over `steps` steps from the current (stable) learning rates: `shape` "linear", or
+    "1-sqrt", lr = peak * (1 - sqrt(progress)), which beats linear (Hagele et al. 2024, arXiv 2405.18392,
+    Takeaway 2).
 
     It runs on a copy of the training state: `run` trains the branch, `save` keeps it, and the stable run
     resumes exactly where it was.
     """
 
-    def __init__(self, policy, optimizer, steps: int):
+    SHAPES = {"linear": lambda x: 1.0 - x, "1-sqrt": lambda x: 1.0 - math.sqrt(x)}
+
+    def __init__(self, policy, optimizer, steps: int, shape: str = "linear"):
         self.policy, self.optimizer, self.steps = policy, optimizer, steps
+        self.shape = self.SHAPES[shape]
 
     def run(self, train_step, save) -> None:
         weights = {k: v.detach().clone() for k, v in self.policy.state_dict().items()}
@@ -117,7 +124,7 @@ class DecayBranch:
         peaks = [g["lr"] for g in self.optimizer.param_groups]
         try:
             for i in range(self.steps):
-                frac = 1.0 - (i + 1) / self.steps
+                frac = self.shape((i + 1) / self.steps)
                 for g, peak in zip(self.optimizer.param_groups, peaks, strict=True):
                     g["lr"] = peak * frac
                 train_step()
