@@ -46,6 +46,7 @@ from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.random_utils import set_seed
 
+from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
 from warmstart import SOURCE_KEY, DecayBranch, Tagged, pcgrad_backward, wsd_lambda
@@ -306,7 +307,7 @@ def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
 
 
 def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None,
-              state_dims: list[int] | None = None) -> None:
+              state_dims: list[int] | None = None) -> Path:
     ckpt_dir = output_dir / "checkpoints" / f"{step:06d}"
     model_dir = ckpt_dir / "pretrained_model"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -341,6 +342,7 @@ def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: 
 
     torch.save({"step": step}, ckpt_dir / "training_step.pt")
     logger.info(f"Checkpoint saved → {ckpt_dir}")
+    return ckpt_dir
 
 
 @torch.no_grad()
@@ -732,6 +734,16 @@ def train(args):
                     f"{total / args.fisher_batches:.4f}) -> {args.fisher_out}")
         return
 
+    # Every save leaves this machine as soon as it is written (ckpt_sync.py); off only for smoke runs.
+    sync = None if args.no_ckpt_push else CheckpointSync.for_run(output_dir, args.ckpt_repo_id)
+    if sync is not None:
+        logger.info(f"Checkpoints push to {sync.repo_id}")
+
+    def save(step, root, sched):
+        ckpt = save_ckpt(policy, optimizer, sched, step, root, stats_json, plain, state_dims)
+        if sync is not None:
+            sync.push(ckpt)
+
     def train_step(batch):
         """One optimizer step on `batch` (the schedule and EMA are stepped by the caller)."""
         source = batch.pop(SOURCE_KEY, None)
@@ -816,7 +828,7 @@ def train(args):
             if ema is not None:
                 ema.store(policy.parameters())
                 ema.copy_to(policy.parameters())
-            save_ckpt(policy, optimizer, scheduler, step, output_dir, stats_json, plain, state_dims)
+            save(step, output_dir, scheduler)
             if ema is not None:
                 ema.restore(policy.parameters())
 
@@ -826,7 +838,7 @@ def train(args):
             logger.info(f"step {step:6d}  decay branch to step {end}")
             DecayBranch(policy, optimizer, length, args.decay_shape).run(
                 lambda: train_step(next_batch()),
-                lambda: save_ckpt(policy, optimizer, None, end, output_dir / "decayed", stats_json, plain, state_dims))
+                lambda: save(end, output_dir / "decayed", None))
             if use_wandb:
                 wandb.log({"decay/branch_end": end}, step=step)
 
@@ -847,6 +859,12 @@ def train(args):
 
     if use_wandb:
         wandb.finish()
+    if sync is not None:
+        failed = sync.close()
+        if failed:
+            # A checkpoint that never left this machine is a failed run: scratch and pods do not keep it.
+            raise SystemExit(f"CHECKPOINT PUSH FAILED to {sync.repo_id}, only in {output_dir}: {failed}")
+        logger.info(f"All checkpoints pushed to {sync.repo_id}")
     logger.info("Training complete.")
 
 
@@ -878,6 +896,11 @@ def parse_args():
     p.add_argument("--val_plan_stride", type=int, default=5, help="Sample plans on every Nth held-out frame")
     p.add_argument("--num_workers", type=int, default=8)
     p.add_argument("--hub_repo_id", type=str, default=None)
+    p.add_argument("--ckpt_repo_id", default=None,
+                   help="Hub model repo every checkpoint (and decay branch) is pushed to, whole, as it is saved "
+                        "(default: ACCOUNT/<output dir name>_ckpt)")
+    p.add_argument("--no_ckpt_push", action="store_true",
+                   help="Keep checkpoints only in --output_dir: smoke runs, never real ones")
     p.add_argument("--wandb_project", type=str, default=None)
     p.add_argument("--wandb_entity", type=str, default=None)
     p.add_argument("--wandb_name", type=str, default=None, help="W&B run name (default: the output directory)")
