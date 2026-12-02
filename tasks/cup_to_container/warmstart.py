@@ -12,8 +12,10 @@ product), each is projected onto the normal plane of the other before they are s
 """
 
 import math
+from pathlib import Path
 
 import torch
+from safetensors.torch import load_model
 
 SOURCE_KEY = "frame_source"  # 0: the base dataset, 1: the extra one
 
@@ -134,3 +136,15 @@ class DecayBranch:
             self.optimizer.load_state_dict(opt_state)
             for g, peak in zip(self.optimizer.param_groups, peaks, strict=True):
                 g["lr"] = peak
+
+
+def load_stable_checkpoint(policy, optimizer, ckpt_dir: Path, device) -> int:
+    """Load a train.py checkpoint (checkpoints/NNNNNN: pretrained_model/model.safetensors, optimizer.pt,
+    training_step.pt) into `policy` and `optimizer`, so a DecayBranch can run from it as if training had just
+    reached it. Returns its step. The optimizer's param groups come back with the learning rates they had,
+    the stable ones a decay starts from."""
+    ckpt_dir = Path(ckpt_dir)
+    load_model(policy, ckpt_dir / "pretrained_model" / "model.safetensors", device=str(device))
+    optimizer.load_state_dict(torch.load(ckpt_dir / "optimizer.pt", map_location=device, weights_only=False))
+    return int(torch.load(ckpt_dir / "training_step.pt", weights_only=False)["step"])
+

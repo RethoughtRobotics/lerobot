@@ -52,7 +52,7 @@ from augment import ABCAugment, Augmented
 from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
-from warmstart import SOURCE_KEY, DecayBranch, Tagged, pcgrad_backward, wsd_lambda
+from warmstart import SOURCE_KEY, DecayBranch, Tagged, load_stable_checkpoint, pcgrad_backward, wsd_lambda
 from wrapped_dataset import ACTIONS, CupToContainerDataset, split_episodes
 
 # The Multi-Task DiT's denoiser layers LoRA adapts: each transformer block's attention projections and
@@ -822,6 +822,20 @@ def train(args):
         optimizer.step()
         return loss, output_dict
 
+    if args.decay_from:
+        # Only decay branches, each from a saved stable checkpoint (weights, optimizer state, step), as the
+        # training loop branches them; saved under OUTPUT/decayed as they would have been.
+        for ckpt in args.decay_from:
+            step = load_stable_checkpoint(policy, optimizer, ckpt, device)
+            length = round(args.decay_frac * step) if args.decay_frac else args.decay_steps
+            end = step + length
+            logger.info(f"decay branch of {ckpt} (step {step}) to step {end}")
+            DecayBranch(policy, optimizer, length, args.decay_shape).run(
+                lambda: train_step(next_batch()),
+                lambda: save(end, output_dir / "decayed", None))
+        logger.info("Decay branches complete.")
+        return
+
     for step in range(1, args.steps + 1):
         batch = next_batch()
 
@@ -1013,6 +1027,11 @@ def parse_args():
                    help="With --schedule wsd: steps from which a --decay_steps linear decay to zero is branched off "
                         "and saved under OUTPUT/decayed/checkpoints/STEP+DECAY_STEPS; the stable run goes on")
     p.add_argument("--decay_steps", type=int, default=500, help="Length of each --decay_at branch")
+    p.add_argument("--decay_from", nargs="*", default=[],
+                   help="Instead of training: from each of these saved checkpoints (OUTPUT/checkpoints/NNNNNN, "
+                        "with optimizer.pt), run only its decay branch (--decay_frac or --decay_steps, "
+                        "--decay_shape), saved under --output_dir/decayed. The data and policy flags must match "
+                        "the run that saved them.")
     p.add_argument("--decay_shape", choices=["linear", "1-sqrt"], default="linear",
                    help="Shape of each --decay_at branch: 1-sqrt beats linear (Hagele et al. 2024)")
     p.add_argument("--fisher_out", default=None,

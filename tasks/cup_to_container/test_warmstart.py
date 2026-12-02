@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from warmstart import SOURCE_KEY, DecayBranch, pcgrad, pcgrad_backward, subset, wsd_lambda  # noqa: E402
+from warmstart import SOURCE_KEY, DecayBranch, load_stable_checkpoint, pcgrad, pcgrad_backward, subset, wsd_lambda  # noqa: E402
 
 
 def test_pcgrad_no_conflict_is_the_sum():
@@ -107,3 +107,31 @@ def test_blend_ends_and_middle():
     assert torch.equal(blend(base, tuned, 1.0)["w"], tuned["w"])
     assert torch.allclose(blend(base, tuned, 0.25)["w"], torch.full((3,), 0.25))
     assert blend(base, tuned, 0.5)["n"].item() == 7  # integer tensors are not blended
+
+
+def test_load_stable_checkpoint_restores_weights_optimizer_and_step(tmp_path):
+    from safetensors.torch import save_model
+
+    torch.manual_seed(0)
+    net = torch.nn.Linear(4, 3)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
+    for _ in range(3):
+        opt.zero_grad()
+        net(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+    ckpt = tmp_path / "checkpoints" / "015000"
+    (ckpt / "pretrained_model").mkdir(parents=True)
+    save_model(net, ckpt / "pretrained_model" / "model.safetensors")
+    torch.save(opt.state_dict(), ckpt / "optimizer.pt")
+    torch.save({"step": 15000}, ckpt / "training_step.pt")
+
+    fresh = torch.nn.Linear(4, 3)
+    fresh_opt = torch.optim.AdamW(fresh.parameters(), lr=0.0)  # a warmup schedule's first lr, say
+    step = load_stable_checkpoint(fresh, fresh_opt, ckpt, "cpu")
+    assert step == 15000
+    assert all(torch.equal(a, b) for a, b in zip(net.state_dict().values(), fresh.state_dict().values()))
+    assert fresh_opt.param_groups[0]["lr"] == 1e-4
+    moments = [s["exp_avg"] for s in opt.state_dict()["state"].values()]
+    loaded = [s["exp_avg"] for s in fresh_opt.state_dict()["state"].values()]
+    assert all(torch.equal(a, b) for a, b in zip(moments, loaded))
+
