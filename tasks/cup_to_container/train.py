@@ -2,8 +2,9 @@
 Training script for CupToContainer — ACT and SmolVLA.
 
 Implements the spec in the CupToContainer training spec document:
-  - Custom TCP-relative action transform  (absolute 8-D → relative 7-D)
-  - 17-D state encoding  (quaternion → 6-D rotation)
+  - --actions tcp_relative (default, one arm): TCP-relative action transform (absolute 8-D to relative 7-D)
+    and 17-D state encoding (quaternion to 6-D rotation); --actions raw: state and actions as the dataset
+    stores them, any size (e.g. a bimanual dataset's joint states and actions)
   - Episode split from the dataset itself: every episode trains except those passed as --val_episodes
   - Normalization stats computed from training split only
 
@@ -52,7 +53,7 @@ from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
 from warmstart import SOURCE_KEY, DecayBranch, Tagged, pcgrad_backward, wsd_lambda
-from wrapped_dataset import CupToContainerDataset, split_episodes
+from wrapped_dataset import ACTIONS, CupToContainerDataset, split_episodes
 
 # The Multi-Task DiT's denoiser layers LoRA adapts: each transformer block's attention projections and
 # MLP (RethoughtAI inference.lora.DIT_TARGETS), as a PEFT target regex over the policy's module names.
@@ -264,13 +265,15 @@ def frames_before_interventions(intervention, episode, n_before: int) -> np.ndar
 
 
 def load_or_compute_stats(stats_path: Path, repo_id: str, dataset_dir: Path | None, video_backend: str,
-                          chunk_size: int, action_start: int = 0, episodes=None) -> dict:
+                          chunk_size: int, action_start: int = 0, episodes=None,
+                          actions: str = "tcp_relative") -> dict:
     if stats_path.exists():
         logger.info(f"Loading cached stats from {stats_path}")
         with open(stats_path) as f:
             return json.load(f)
     logger.info("No cached stats found — computing from training split (this takes a few minutes)...")
-    return compute_stats(repo_id, dataset_dir, stats_path, video_backend, chunk_size, action_start, episodes)
+    return compute_stats(repo_id, dataset_dir, stats_path, video_backend, chunk_size, action_start, episodes,
+                         actions)
 
 
 def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
@@ -309,7 +312,7 @@ def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
 
 
 def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None,
-              state_dims: list[int] | None = None) -> Path:
+              state_dims: list[int] | None = None, actions: str = "tcp_relative") -> Path:
     ckpt_dir = output_dir / "checkpoints" / f"{step:06d}"
     model_dir = ckpt_dir / "pretrained_model"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -336,6 +339,10 @@ def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: 
         # Which of the 17-D state's dimensions the policy sees, in order: inference must cut the same ones.
         with open(model_dir / "state_dims.json", "w") as f:
             json.dump({"of": 17, "dims": state_dims}, f)
+    if actions != "tcp_relative":
+        # What the policy reads and outputs: inference must not apply the TCP-relative transform to it.
+        with open(model_dir / "actions.json", "w") as f:
+            json.dump({"actions": actions}, f)
 
     # Save optimizer state
     torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
@@ -449,13 +456,20 @@ def train(args):
         start_tag = f"_start{action_offsets[0]}" if action_offsets[0] != 0 else ""
         # The cache is keyed by the training episodes too: stats from another split must not be reused.
         split_tag = hashlib.sha1(",".join(map(str, train_episodes)).encode()).hexdigest()[:8]
+        actions_tag = "" if args.actions == "tcp_relative" else f"_{args.actions}"
         stats_path = (Path(__file__).parent /
                       f"stats_{args.dataset_repo_id.split('/')[-1]}_chunk{chunk_size}{start_tag}"
-                      f"_ep{len(train_episodes)}-{split_tag}.json")
+                      f"_ep{len(train_episodes)}-{split_tag}{actions_tag}.json")
         stats_json = load_or_compute_stats(stats_path, args.dataset_repo_id, dataset_dir, args.video_backend,
-                                           chunk_size, action_offsets[0], train_episodes)
+                                           chunk_size, action_offsets[0], train_episodes, args.actions)
     state_dims = parse_state_dims(args.state_dims)
+    if args.actions == "raw" and state_dims is not None:
+        raise SystemExit("--state_dims index the 17-D TCP-relative state; --actions raw keeps the dataset's state")
     if args.init_from:
+        actions_file = Path(args.init_from) / "actions.json"
+        trained = json.loads(actions_file.read_text())["actions"] if actions_file.exists() else "tcp_relative"
+        if trained != args.actions:
+            raise SystemExit(f"--actions {args.actions}: {args.init_from} was trained on {trained} actions")
         if state_dims is not None:
             raise SystemExit("--state_dims with --init_from: the checkpoint's state layout is fixed")
         # A state-ablation checkpoint: its saved stats are already cut, so only the data must be cut the same way.
@@ -496,7 +510,8 @@ def train(args):
         # Ship uint8 frames from DataLoader workers (4x less IPC than float32); converted on GPU below.
         return_uint8=True,
     )
-    train_dataset = CupToContainerDataset(base_train, stats_json, cameras=args.cameras, state_dims=state_dims)
+    train_dataset = CupToContainerDataset(base_train, stats_json, cameras=args.cameras, state_dims=state_dims,
+                                          actions=args.actions)
     logger.info(f"Cameras: {train_dataset.meta.camera_keys}")
     logger.info(f"Training frames: {len(train_dataset)}")
 
@@ -517,7 +532,8 @@ def train(args):
             base = LeRobotDataset(repo_id=args.corrections_repo_id, root=args.corrections_dir,
                                   delta_timestamps=delta_timestamps, episodes=episodes,
                                   video_backend=args.video_backend, return_uint8=True)
-            frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras, state_dims=state_dims), image_shapes, extra)
+            frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras, state_dims=state_dims,
+                                                            actions=args.actions), image_shapes, extra)
             return base, frames
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
@@ -655,7 +671,8 @@ def train(args):
             video_backend=args.video_backend,
             return_uint8=True,
         )
-        val_dataset = CupToContainerDataset(base_val, stats_json, cameras=args.cameras, state_dims=state_dims)
+        val_dataset = CupToContainerDataset(base_val, stats_json, cameras=args.cameras, state_dims=state_dims,
+                                            actions=args.actions)
         logger.info(f"Validation frames: {len(val_dataset)} (episodes {val_episodes})")
         val_workers = min(4, args.num_workers)
         val_dataloader = torch.utils.data.DataLoader(
@@ -784,7 +801,7 @@ def train(args):
         logger.info(f"Checkpoints push to {sync.repo_id}")
 
     def save(step, root, sched):
-        ckpt = save_ckpt(policy, optimizer, sched, step, root, stats_json, plain, state_dims)
+        ckpt = save_ckpt(policy, optimizer, sched, step, root, stats_json, plain, state_dims, args.actions)
         if sync is not None:
             sync.push(ckpt)
 
@@ -841,7 +858,9 @@ def train(args):
             if ema is not None:
                 ema.store(policy.parameters())
                 ema.copy_to(policy.parameters())
-            plan_samples = args.val_plan_samples if args.policy_type == "multi_task_dit" else 0
+            # Plan error is a TCP position error in mm: raw actions (joints, say) have no such first three dims.
+            plan_samples = (args.val_plan_samples
+                            if args.policy_type == "multi_task_dit" and args.actions == "tcp_relative" else 0)
             val_metrics = evaluate(model, policy, val_dataloader, preprocessor, device, use_autocast, postprocessor,
                                    plan_samples, args.val_plan_stride)
             if ema is not None:
@@ -1014,6 +1033,9 @@ def parse_args():
                         "'intervention' column; 0: off)")
     p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
+    p.add_argument("--actions", choices=ACTIONS, default="tcp_relative",
+                   help="tcp_relative: one arm's 15-D state and 8-D absolute TCP goals, as a 17-D state and 7-D "
+                        "TCP-relative actions (CupToContainer); raw: state and actions as the dataset stores them")
     p.add_argument("--state_dims", default=None,
                    help="Keep only these of the 17 state dims, e.g. '0-9' (TCP pose + gripper) or '9' (gripper); "
                         "0-2 tcp.xyz, 3-8 R_tcp cols, 9 gripper, 10-16 joints (default: all 17)")

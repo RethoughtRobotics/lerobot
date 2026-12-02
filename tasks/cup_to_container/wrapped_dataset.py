@@ -1,12 +1,14 @@
 """
-Dataset wrapper that applies CupToContainer transforms on the fly.
+Dataset wrapper that gives the policy a dataset's state and actions in one of two representations.
 
-Wraps a LeRobotDataset and:
-  - transforms observation.state  (15-D) → (17-D)
-  - transforms action             (K, 8) → (K, 7)  TCP-relative
-  - exposes a patched meta.features with the new shapes
-  - optionally drops cameras (e.g. train wrist-only)
+Wraps a LeRobotDataset and, with `actions="tcp_relative"` (the one-arm CupToContainer layout):
+  - transforms observation.state from 15-D to 17-D
+  - transforms action from (K, 8) absolute to (K, 7) TCP-relative
   - optionally keeps only some of the 17 state dimensions (state ablations)
+With `actions="raw"` the state and actions pass through as the dataset stores them, whatever their size
+(a bimanual dataset's 28-D state and 14-D joint actions, say). Either way it:
+  - exposes a patched meta.features with the shapes the policy sees
+  - optionally drops cameras (e.g. train wrist-only)
   - exposes patched meta.stats (passed in at construction)
 """
 import copy
@@ -14,6 +16,8 @@ import copy
 import torch
 
 from transforms import state_history_to_17d_torch, tcp_relative_torch
+
+ACTIONS = ("tcp_relative", "raw")  # the representations the wrapper and compute_stats know
 
 def split_episodes(total_episodes: int, val_episodes=(), first_n=None) -> tuple[list[int], list[int]]:
     """(training, validation) episode indices of a dataset with `total_episodes` episodes.
@@ -60,9 +64,12 @@ class _PatchedMeta:
         return getattr(self._meta, name)
 
 
-def _patch_features(original_features: dict, drop_keys: list[str], state_dims: list[int] | None = None) -> dict:
+def _patch_features(original_features: dict, drop_keys: list[str], state_dims: list[int] | None = None,
+                    actions: str = "tcp_relative") -> dict:
     """Return a copy of the dataset feature dict with updated shapes for our transformed keys."""
     features = {k: v for k, v in copy.deepcopy(original_features).items() if k not in drop_keys}
+    if actions == "raw":
+        return features
     # observation.state: 15 to 17 (or the kept subset of the 17)
     if "observation.state" in features:
         features["observation.state"]["shape"] = [len(state_dims) if state_dims is not None else 17]
@@ -91,12 +98,19 @@ class CupToContainerDataset(torch.utils.data.Dataset):
     """
 
     def __init__(self, base_dataset, stats: dict, cameras: list[str] | None = None,
-                 state_dims: list[int] | None = None):
+                 state_dims: list[int] | None = None, actions: str = "tcp_relative"):
         """`cameras`: video/image keys to keep; None keeps all. Dropped cameras are removed from
         both the samples and meta.features, so the policy is built without them.
         `state_dims`: indices into the 17-D state to keep, in order; None keeps all 17. `stats` must
-        already hold the matching state stats (train.py's select_state_stats)."""
+        already hold the matching state stats (train.py's select_state_stats). TCP-relative only.
+        `actions`: "tcp_relative" (the 15-D state and 8-D absolute TCP goal of one arm, transformed) or
+        "raw" (state and actions as stored)."""
+        if actions not in ACTIONS:
+            raise ValueError(f"actions {actions!r}: one of {ACTIONS}")
+        if actions == "raw" and state_dims is not None:
+            raise ValueError("state_dims index the 17-D TCP-relative state; raw actions keep the dataset's state")
         self._dataset = base_dataset
+        self._actions = actions
         self._state_idx = None if state_dims is None else torch.as_tensor(state_dims, dtype=torch.long)
         all_cameras = list(base_dataset.meta.camera_keys)
         if cameras is not None:
@@ -104,7 +118,7 @@ class CupToContainerDataset(torch.utils.data.Dataset):
             if unknown:
                 raise ValueError(f"Unknown cameras {sorted(unknown)}; dataset has {all_cameras}")
         self._drop = [] if cameras is None else [k for k in all_cameras if k not in cameras]
-        patched_features = _patch_features(dict(base_dataset.meta.features), self._drop, state_dims)
+        patched_features = _patch_features(dict(base_dataset.meta.features), self._drop, state_dims, actions)
         self.meta = _PatchedMeta(base_dataset.meta, patched_features, stats)
 
     def __len__(self) -> int:
@@ -114,6 +128,8 @@ class CupToContainerDataset(torch.utils.data.Dataset):
         sample = self._dataset[idx]
         for k in self._drop:
             sample.pop(k, None)
+        if self._actions == "raw":
+            return sample
 
         state_raw = sample["observation.state"]   # (15,), or (S, 15) with observation history
         action_raw = sample["action"]              # (K, 8) float32 tensor
