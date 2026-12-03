@@ -1,7 +1,7 @@
 # Correction rounds (rounds.py): append one entry per round once its data is on the Hub. Datasets are repo@sha.
 recipe:
   new_share: 0.25  # the new dataset's minimum share of samples
-  min_passes: 15  # passes every dataset gets at least (sim: new-data success peaked at 14 to 34)
+  min_passes: 20  # passes every dataset gets at least: the middle of the sim window (new-data success peaked at 14 to 34)
   batch_size: 96
   lr: 3.0e-4
   warmup: 250
@@ -10,5 +10,5 @@ base: andnetdeboer/BlueCupRedKin100_measured_lead6_inpainted_v2@28142291acffb0ba
 rounds:
   - new: andnetdeboer/BlueCupRed_OOD_20_measured_lead6@9b0994511d9d8550aa05d26edea16bc4cb4b94d1
     init: andnetdeboer/multitaskdit_BlueCupRedKin100_measured_lead6_inpainted_v2_all100_wsd1e4lin_s0_d16500
-  - new: andnetdeboer/BlueCupRed_FallenCup_20_measured_lead6@3bb2e8eed99c984fd1f2805f66048fc2f01c23e3
+  - new: andnetdeboer/BlueCupRed_FallenCup_50_measured_lead6@bc8240aba575cc8a98c74dd4859761c846150a75
     init: andnetdeboer/multitaskdit_BlueCupRedKin100_inpainted_v2_wsd1e4lin_r1_ood20m25_s0_5000  # round 1's trunk
