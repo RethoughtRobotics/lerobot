@@ -52,7 +52,16 @@ from augment import ABCAugment, Augmented
 from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
-from warmstart import SOURCE_KEY, DecayBranch, Tagged, load_stable_checkpoint, pcgrad_backward, wsd_lambda
+from warmstart import (
+    SOURCE_KEY,
+    DecayBranch,
+    Tagged,
+    continue_optimizer,
+    is_training_checkpoint,
+    load_stable_checkpoint,
+    pcgrad_backward,
+    wsd_lambda,
+)
 from wrapped_dataset import ACTIONS, CupToContainerDataset, split_episodes
 
 # The Multi-Task DiT's denoiser layers LoRA adapts: each transformer block's attention projections and
@@ -419,6 +428,15 @@ def train(args):
     if args.init_from and (args.vision_encoder_type or args.vision_encoder_name or args.image_resize_pad
                            or args.image_stats != "dataset"):
         raise SystemExit("--vision_encoder_*, --image_resize_pad, --image_stats with --init_from: the checkpoint's are kept")
+    # An update from a training checkpoint (checkpoints/NNNNNN, with its optimizer) continues that run: its weights and
+    # Adam state, no warmup by default, at --lr (a step up from the base's rate, say). A bare model folder or Hub model
+    # has no optimizer state, so the update starts a fresh optimizer with a warmup instead.
+    continue_from = Path(args.init_from) if args.init_from and is_training_checkpoint(args.init_from) else None
+    if continue_from is not None:
+        if args.lora_rank or args.schedule != "wsd":
+            raise SystemExit(f"--init_from {continue_from} continues a run: it needs --schedule wsd and no --lora_rank")
+        args.init_from = str(continue_from / "pretrained_model")
+        logger.info(f"Continuing the run of {continue_from}: its weights and optimizer state")
     if args.init_from:
         # The checkpoint's own config and stats: new stats would shift what its inputs mean.
         from lerobot.configs.policies import PreTrainedConfig
@@ -606,6 +624,8 @@ def train(args):
             policy.config.optimizer_lr = args.lr
             logger.info(f"Peak learning rate: {args.lr}")
         optimizer, scheduler = build_optimizer(args.policy_type, policy, args.steps)
+        if continue_from is not None:
+            continue_optimizer(optimizer, continue_from, device)
         if args.schedule == "wsd":
             # The preset's param groups and their lr ratios are kept; only the schedule changes.
             warmup = args.warmup_steps if args.warmup_steps is not None else 0
@@ -982,7 +1002,8 @@ def parse_args():
     p.add_argument("--wandb_entity", type=str, default=None)
     p.add_argument("--wandb_name", type=str, default=None, help="W&B run name (default: the output directory)")
     p.add_argument("--warmup_steps", type=int, default=None,
-                   help="Learning-rate warmup steps (default: the policy config's, the checkpoint's with --init_from)")
+                   help="Learning-rate warmup steps (default: the policy config's, the checkpoint's with --init_from; "
+                        "none when --init_from is a training checkpoint, whose run continues)")
     p.add_argument("--wandb_group", type=str, default=None, help="W&B group, to show related runs together")
     p.add_argument("--wandb_tags", type=str, nargs="*", default=None, help="W&B tags")
     p.add_argument("--probe_frames", type=int, default=0,
@@ -1014,7 +1035,9 @@ def parse_args():
     p.add_argument("--vision_token_layer", type=int, default=-1,
                    help="Vision encoder hidden layer of those tokens: -1 last, -2 penultimate")
     p.add_argument("--init_from", default=None,
-                   help="A trained checkpoint (pretrained_model dir) to fine-tune: its config and stats are kept")
+                   help="The model to update: its config and stats are kept. A training checkpoint "
+                        "(OUTPUT/checkpoints/NNNNNN) continues that run (optimizer state, no warmup, --lr); a "
+                        "pretrained_model folder or Hub model starts a fresh optimizer with a warmup")
     p.add_argument("--lora_rank", type=int, default=0,
                    help="Train only LoRA of this rank on the Multi-Task DiT's denoiser (0: off)")
     p.add_argument("--lora_alpha", type=float, default=None, help="LoRA alpha (default: the rank)")

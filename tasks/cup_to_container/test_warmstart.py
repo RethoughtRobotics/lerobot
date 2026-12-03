@@ -6,7 +6,17 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from warmstart import SOURCE_KEY, DecayBranch, load_stable_checkpoint, pcgrad, pcgrad_backward, subset, wsd_lambda  # noqa: E402
+from warmstart import (  # noqa: E402
+    SOURCE_KEY,
+    DecayBranch,
+    continue_optimizer,
+    is_training_checkpoint,
+    load_stable_checkpoint,
+    pcgrad,
+    pcgrad_backward,
+    subset,
+    wsd_lambda,
+)
 
 
 def test_pcgrad_no_conflict_is_the_sum():
@@ -135,3 +145,39 @@ def test_load_stable_checkpoint_restores_weights_optimizer_and_step(tmp_path):
     loaded = [s["exp_avg"] for s in fresh_opt.state_dict()["state"].values()]
     assert all(torch.equal(a, b) for a, b in zip(moments, loaded))
 
+
+def _trained_checkpoint(tmp_path, lr=1e-4):
+    """A train.py-style checkpoint of a small net after a few AdamW steps at `lr`, two param groups (0.1x for one)."""
+    torch.manual_seed(0)
+    net = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 3))
+    opt = torch.optim.AdamW([{"params": net[0].parameters(), "lr": 0.1 * lr}, {"params": net[1].parameters()}], lr=lr)
+    torch.optim.lr_scheduler.LambdaLR(opt, wsd_lambda(0))  # sets initial_lr, as the training run's scheduler did
+    for _ in range(3):
+        opt.zero_grad()
+        net(torch.randn(8, 4)).pow(2).mean().backward()
+        opt.step()
+    ckpt = tmp_path / "checkpoints" / "005000"
+    (ckpt / "pretrained_model").mkdir(parents=True)
+    torch.save(opt.state_dict(), ckpt / "optimizer.pt")
+    return net, opt, ckpt
+
+
+def test_only_a_folder_with_optimizer_state_is_a_training_checkpoint(tmp_path):
+    _, _, ckpt = _trained_checkpoint(tmp_path)
+    assert is_training_checkpoint(ckpt)
+    assert not is_training_checkpoint(ckpt / "pretrained_model")
+    assert not is_training_checkpoint(tmp_path / "missing")
+
+
+def test_continue_optimizer_keeps_adam_state_and_takes_the_new_rate(tmp_path):
+    net, opt, ckpt = _trained_checkpoint(tmp_path, lr=1e-4)
+    new = torch.optim.AdamW([{"params": net[0].parameters(), "lr": 3e-5}, {"params": net[1].parameters()}], lr=3e-4)
+    continue_optimizer(new, ckpt, "cpu")
+    assert [g["lr"] for g in new.param_groups] == [3e-5, 3e-4]  # the update's rate, the 0.1x ratio as built
+    assert all("initial_lr" not in g for g in new.param_groups)
+    old = [s["exp_avg_sq"] for s in opt.state_dict()["state"].values()]
+    loaded = [s["exp_avg_sq"] for s in new.state_dict()["state"].values()]
+    assert all(torch.equal(a, b) for a, b in zip(old, loaded, strict=True))
+    # a schedule built now scales the update's rate: constant from the first step, no warmup
+    scheduler = torch.optim.lr_scheduler.LambdaLR(new, wsd_lambda(0))
+    assert scheduler.get_last_lr() == [3e-5, 3e-4]

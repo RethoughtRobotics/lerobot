@@ -148,3 +148,22 @@ def load_stable_checkpoint(policy, optimizer, ckpt_dir: Path, device) -> int:
     optimizer.load_state_dict(torch.load(ckpt_dir / "optimizer.pt", map_location=device, weights_only=False))
     return int(torch.load(ckpt_dir / "training_step.pt", weights_only=False)["step"])
 
+
+
+def is_training_checkpoint(path: Path) -> bool:
+    """A train.py checkpoint folder (checkpoints/NNNNNN: pretrained_model/ and optimizer.pt), which an update can
+    continue, as opposed to a bare model folder or Hub model, which it can only start from."""
+    path = Path(path)
+    return (path / "pretrained_model").is_dir() and (path / "optimizer.pt").is_file()
+
+
+def continue_optimizer(optimizer, ckpt_dir: Path, device) -> None:
+    """Load a training checkpoint's optimizer state (Adam's moment estimates, step counts) into `optimizer`, keeping
+    the learning rates `optimizer` was built with: an update continues the run's optimizer at its own rate (a step up
+    from the base's, say), with the param groups' ratios (the vision encoder's) as built. The loaded `initial_lr` is
+    dropped too, or a new LambdaLR would scale the old run's rate instead of this one's."""
+    rates = [g["lr"] for g in optimizer.param_groups]
+    optimizer.load_state_dict(torch.load(Path(ckpt_dir) / "optimizer.pt", map_location=device, weights_only=False))
+    for group, lr in zip(optimizer.param_groups, rates, strict=True):
+        group["lr"] = lr
+        group.pop("initial_lr", None)
