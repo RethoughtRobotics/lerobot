@@ -172,6 +172,9 @@ def test_only_a_folder_with_optimizer_state_is_a_training_checkpoint(tmp_path):
 def test_continue_optimizer_keeps_adam_state_and_takes_the_new_rate(tmp_path):
     net, opt, ckpt = _trained_checkpoint(tmp_path, lr=1e-4)
     new = torch.optim.AdamW([{"params": net[0].parameters(), "lr": 3e-5}, {"params": net[1].parameters()}], lr=3e-4)
+    # train.py builds the policy's preset schedule first: its warmup sets lr to 0 and keeps the rate as initial_lr
+    torch.optim.lr_scheduler.LambdaLR(new, wsd_lambda(1000))
+    assert [g["lr"] for g in new.param_groups] == [3e-5 / 1000, 3e-4 / 1000]
     continue_optimizer(new, ckpt, "cpu")
     assert [g["lr"] for g in new.param_groups] == [3e-5, 3e-4]  # the update's rate, the 0.1x ratio as built
     assert all("initial_lr" not in g for g in new.param_groups)

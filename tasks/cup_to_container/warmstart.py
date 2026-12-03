@@ -162,7 +162,9 @@ def continue_optimizer(optimizer, ckpt_dir: Path, device) -> None:
     the learning rates `optimizer` was built with: an update continues the run's optimizer at its own rate (a step up
     from the base's, say), with the param groups' ratios (the vision encoder's) as built. The loaded `initial_lr` is
     dropped too, or a new LambdaLR would scale the old run's rate instead of this one's."""
-    rates = [g["lr"] for g in optimizer.param_groups]
+    # The configured rate: a scheduler already built on `optimizer` (train.py's policy preset) set `lr` to its
+    # warmup's first value, 0, and kept the configured one as `initial_lr`.
+    rates = [g.get("initial_lr", g["lr"]) for g in optimizer.param_groups]
     optimizer.load_state_dict(torch.load(Path(ckpt_dir) / "optimizer.pt", map_location=device, weights_only=False))
     for group, lr in zip(optimizer.param_groups, rates, strict=True):
         group["lr"] = lr
