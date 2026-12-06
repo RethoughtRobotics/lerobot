@@ -601,7 +601,8 @@ def train(args):
                 raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
             policy.config.scheduler_warmup_steps = args.warmup_steps
             logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
-        for flag, field, value in (("--weight_decay", "optimizer_weight_decay", args.weight_decay),
+        for flag, field, value in (("--vision_lr_multiplier", "vision_encoder_lr_multiplier", args.vision_lr_multiplier),
+                                   ("--weight_decay", "optimizer_weight_decay", args.weight_decay),
                                    ("--adam_betas", "optimizer_betas", tuple(args.adam_betas) if args.adam_betas else None)):
             if value is None:
                 continue
@@ -1007,6 +1008,8 @@ def parse_args():
                    help="Train on only the first N non-validation episodes (default: all of them)")
     p.add_argument("--vision_encoder", choices=sorted(VISION_RECIPES), default=None,
                    help="Multi-Task DiT vision recipe from vision_encoders.VISION_RECIPES (default: the config's, clip)")
+    p.add_argument("--vision_lr_multiplier", type=float, default=None,
+                   help="Override the recipe's vision encoder lr, as a fraction of --lr (clip 0.1, dinov3 1.0)")
     p.add_argument("--augment", choices=["none", "abc"], default="none",
                    help="abc: ABC-DiT's colour jitter on every camera during training")
     p.add_argument("--augment_geometric", nargs="*", default=[],
