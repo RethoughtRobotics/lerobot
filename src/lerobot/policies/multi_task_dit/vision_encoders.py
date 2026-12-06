@@ -10,10 +10,14 @@ loading unchanged.
   after the final norm: DINOv2 and DINOv3 (whose register tokens follow the CLS token), SigLIP excluded (it
   has no CLS token). DINOv3 ViT-B/16 is the vision backbone of ABC-DiT (Amazon FAR, "Scalable Behavior
   Cloning with Open Data, Training, and Evaluation", 2026), which trains it at the policy's learning rate.
+
+A training run picks a whole recipe by name from VISION_RECIPES (backbone, model, learning rate, image
+geometry, image normalization), so the settings that belong together cannot be mixed.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -107,3 +111,34 @@ def pixel_stats(encoder_type: str) -> tuple[tuple[float, ...], tuple[float, ...]
     if encoder_type not in VISION_ENCODERS:
         raise ValueError(f"vision_encoder_type {encoder_type!r}: one of {sorted(VISION_ENCODERS)}")
     return VISION_ENCODERS[encoder_type].pixel_stats
+
+
+@dataclass(frozen=True)
+class VisionRecipe:
+    """A backbone and how a fresh Multi-Task DiT trains it. The config keeps the individual fields, so a
+    checkpoint records what was applied."""
+
+    encoder_type: str  # a VISION_ENCODERS key
+    model_name: str  # its Hugging Face model
+    lr_multiplier: float  # its learning rate as a fraction of the policy's
+    resize_pad: bool  # resize each camera to 224 keeping its aspect ratio and pad, not stretch and crop
+    pretraining_stats: bool  # normalize images by the backbone's pretraining stats, not the dataset's colours
+
+    def apply(self, config) -> None:
+        """Set this recipe's fields on a MultiTaskDiTConfig."""
+        config.vision_encoder_type = self.encoder_type
+        config.vision_encoder_name = self.model_name
+        config.vision_encoder_lr_multiplier = self.lr_multiplier
+        if self.resize_pad:
+            config.image_resize_pad = True
+            config.image_resize_shape = (224, 224)
+            config.image_crop_shape = None
+
+
+VISION_RECIPES: dict[str, VisionRecipe] = {
+    # The config's defaults: CLIP at 0.1x the policy's rate, stretch and crop, dataset colour stats.
+    "clip": VisionRecipe("clip", "openai/clip-vit-base-patch16", 0.1, resize_pad=False, pretraining_stats=False),
+    # ABC-DiT's vision setup: DINOv3 ViT-B/16 at the policy's rate, aspect-preserving pad, ImageNet stats.
+    "dinov3": VisionRecipe("hf_vit", "facebook/dinov3-vitb16-pretrain-lvd1689m", 1.0, resize_pad=True,
+                           pretraining_stats=True),
+}

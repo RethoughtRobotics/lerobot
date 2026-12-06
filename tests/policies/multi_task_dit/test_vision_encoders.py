@@ -73,3 +73,28 @@ def test_resize_with_pad_keeps_aspect_and_centres():
     assert rows.sum().item() == 126  # 360 * 224 / 640
     assert not rows[0] and not rows[-1] and rows[112]
     assert ResizeWithPad((224, 224))(torch.ones(5, 2, 3, 400, 640)).shape == (5, 2, 3, 224, 224)
+
+
+def test_clip_recipe_is_the_config_default():
+    cfg = MultiTaskDiTConfig()
+    before = vars(cfg).copy()
+    ve.VISION_RECIPES["clip"].apply(cfg)
+    assert vars(cfg) == before
+    assert not ve.VISION_RECIPES["clip"].pretraining_stats
+
+
+def test_dinov3_recipe_sets_every_field_together():
+    cfg = MultiTaskDiTConfig()
+    ve.VISION_RECIPES["dinov3"].apply(cfg)
+    assert cfg.vision_encoder_type == "hf_vit" and "dinov3" in cfg.vision_encoder_name
+    assert cfg.vision_encoder_lr_multiplier == 1.0
+    assert cfg.image_resize_pad and cfg.image_resize_shape == (224, 224) and cfg.image_crop_shape is None
+    assert ve.VISION_RECIPES["dinov3"].pretraining_stats
+
+
+def test_every_recipe_names_a_registered_encoder_and_validates():
+    for recipe in ve.VISION_RECIPES.values():
+        assert recipe.encoder_type in ve.VISION_ENCODERS
+        cfg = MultiTaskDiTConfig()
+        recipe.apply(cfg)
+        cfg.__post_init__()

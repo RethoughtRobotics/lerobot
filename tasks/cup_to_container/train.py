@@ -41,7 +41,7 @@ from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig
-from lerobot.policies.multi_task_dit.vision_encoders import pixel_stats
+from lerobot.policies.multi_task_dit.vision_encoders import VISION_RECIPES, pixel_stats
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.vita.configuration_vita import VitaConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
@@ -425,9 +425,8 @@ def train(args):
                 f"validation {val_episodes or 'none'}")
 
     # ── stats ─────────────────────────────────────────────────────────────────
-    if args.init_from and (args.vision_encoder_type or args.vision_encoder_name or args.image_resize_pad
-                           or args.image_stats != "dataset"):
-        raise SystemExit("--vision_encoder_*, --image_resize_pad, --image_stats with --init_from: the checkpoint's are kept")
+    if args.init_from and args.vision_encoder:
+        raise SystemExit("--vision_encoder with --init_from: the checkpoint's encoder and image stats are kept")
     # An update from a training checkpoint (checkpoints/NNNNNN, with its optimizer) continues that run: its weights and
     # Adam state, no warmup by default, at --lr (a step up from the base's rate, say). A bare model folder or Hub model
     # has no optimizer state, so the update starts a fresh optimizer with a warmup instead.
@@ -456,18 +455,11 @@ def train(args):
                 raise SystemExit("--vision_cross_attention: Multi-Task DiT only")
             policy_cfg.vision_cross_attention = True
             policy_cfg.vision_token_layer = args.vision_token_layer
-        if args.vision_encoder_type or args.vision_encoder_name or args.image_resize_pad:
+        if args.vision_encoder:
             if args.policy_type != "multi_task_dit":
-                raise SystemExit("--vision_encoder_type, --vision_encoder_name, --image_resize_pad: Multi-Task DiT only")
-            if args.vision_encoder_type:
-                policy_cfg.vision_encoder_type = args.vision_encoder_type
-            if args.vision_encoder_name:
-                policy_cfg.vision_encoder_name = args.vision_encoder_name
-            if args.image_resize_pad:
-                # Keep each camera's aspect ratio and pad to the encoder's square input (ABC-DiT), no crop.
-                policy_cfg.image_resize_pad = True
-                policy_cfg.image_resize_shape = (224, 224)
-                policy_cfg.image_crop_shape = None
+                raise SystemExit("--vision_encoder: Multi-Task DiT only")
+            VISION_RECIPES[args.vision_encoder].apply(policy_cfg)
+            logger.info(f"Vision encoder: {args.vision_encoder} {VISION_RECIPES[args.vision_encoder]}")
         action_offsets = list(policy_cfg.action_delta_indices)
         # TCP-relative action stats depend on the horizon (later steps drift further from the
         # current pose) and on where the window starts, so the cache is keyed by both.
@@ -499,7 +491,7 @@ def train(args):
         # The cache holds the full 17-D stats; only the state's are cut, the action's stay as computed.
         stats_json = select_state_stats(stats_json, state_dims)
         logger.info(f"State dims kept: {state_dims} of 17")
-    if args.image_stats == "encoder":
+    if args.vision_encoder and VISION_RECIPES[args.vision_encoder].pretraining_stats:
         # Normalize images as the encoder was pretrained (ABC-DiT), not by this dataset's colours. The stats
         # are saved with every checkpoint, so inference normalizes the same way.
         mean, std = pixel_stats(policy_cfg.vision_encoder_type)
@@ -609,8 +601,7 @@ def train(args):
                 raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
             policy.config.scheduler_warmup_steps = args.warmup_steps
             logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
-        for flag, field, value in (("--vision_lr_multiplier", "vision_encoder_lr_multiplier", args.vision_lr_multiplier),
-                                   ("--weight_decay", "optimizer_weight_decay", args.weight_decay),
+        for flag, field, value in (("--weight_decay", "optimizer_weight_decay", args.weight_decay),
                                    ("--adam_betas", "optimizer_betas", tuple(args.adam_betas) if args.adam_betas else None)):
             if value is None:
                 continue
@@ -1014,16 +1005,8 @@ def parse_args():
                    help="Seed of the weights' init, the sampling order and the noise; a run's replicates differ only here")
     p.add_argument("--train_episodes", type=int, default=None,
                    help="Train on only the first N non-validation episodes (default: all of them)")
-    p.add_argument("--vision_encoder_type", default=None,
-                   help="Multi-Task DiT vision encoder: a vision_encoders.VISION_ENCODERS key (clip, hf_vit)")
-    p.add_argument("--vision_encoder_name", default=None,
-                   help="Its Hugging Face model, e.g. facebook/dinov3-vitb16-pretrain-lvd1689m with hf_vit")
-    p.add_argument("--vision_lr_multiplier", type=float, default=None,
-                   help="Vision encoder lr as a fraction of --lr (config default 0.1; ABC-DiT trains it at 1.0)")
-    p.add_argument("--image_resize_pad", action="store_true",
-                   help="Resize each camera to 224 keeping its aspect ratio and pad (ABC-DiT), not stretch and crop")
-    p.add_argument("--image_stats", choices=["dataset", "encoder"], default="dataset",
-                   help="Normalize images by this dataset's colour stats, or by the encoder's pretraining stats")
+    p.add_argument("--vision_encoder", choices=sorted(VISION_RECIPES), default=None,
+                   help="Multi-Task DiT vision recipe from vision_encoders.VISION_RECIPES (default: the config's, clip)")
     p.add_argument("--augment", choices=["none", "abc"], default="none",
                    help="abc: ABC-DiT's colour jitter on every camera during training")
     p.add_argument("--augment_geometric", nargs="*", default=[],
