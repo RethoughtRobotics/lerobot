@@ -2,8 +2,9 @@
 Training script for CupToContainer — ACT and SmolVLA.
 
 Implements the spec in the CupToContainer training spec document:
-  - Custom TCP-relative action transform  (absolute 8-D → relative 7-D)
-  - 17-D state encoding  (quaternion → 6-D rotation)
+  - --actions tcp_relative (default, one arm): TCP-relative action transform (absolute 8-D to relative 7-D)
+    and 17-D state encoding (quaternion to 6-D rotation); --actions raw: state and actions as the dataset
+    stores them, any size (e.g. a bimanual dataset's joint states and actions)
   - Episode split from the dataset itself: every episode trains except those passed as --val_episodes
   - Normalization stats computed from training split only
 
@@ -40,15 +41,28 @@ from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig
+from lerobot.policies.multi_task_dit.vision_encoders import VISION_RECIPES, pixel_stats
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.vita.configuration_vita import VitaConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.random_utils import set_seed
 
+from augment import ABCAugment, Augmented
+from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
-from wrapped_dataset import CupToContainerDataset, split_episodes
+from warmstart import (
+    SOURCE_KEY,
+    DecayBranch,
+    Tagged,
+    continue_optimizer,
+    is_training_checkpoint,
+    load_stable_checkpoint,
+    pcgrad_backward,
+    wsd_lambda,
+)
+from wrapped_dataset import ACTIONS, CupToContainerDataset, split_episodes
 
 # The Multi-Task DiT's denoiser layers LoRA adapts: each transformer block's attention projections and
 # MLP (RethoughtAI inference.lora.DIT_TARGETS), as a PEFT target regex over the policy's module names.
@@ -68,6 +82,31 @@ def _json_stats_to_tensors(stats: dict, device: torch.device) -> dict:
             for name in ("mean", "std", "min", "max")
             if s.get(name) is not None
         }
+    return out
+
+
+def parse_state_dims(spec: str | None) -> list[int] | None:
+    """'0-9' or '9' or '0-2,9' to indices into the 17-D state ([tcp.xyz 0-2, R_tcp cols 3-8, gripper 9,
+    joints 10-16]); None keeps all 17."""
+    if spec is None:
+        return None
+    dims = []
+    for part in spec.split(","):
+        lo, _, hi = part.strip().partition("-")
+        dims.extend(range(int(lo), int(hi or lo) + 1))
+    if not dims or len(set(dims)) != len(dims) or not all(0 <= d < 17 for d in dims):
+        raise SystemExit(f"--state_dims {spec!r}: need distinct indices in 0..16")
+    return dims
+
+
+def select_state_stats(stats: dict, dims: list[int]) -> dict:
+    """The 17-D state's stats cut to `dims`. Every other key, the action's included, is left exactly as
+    computed, so an ablation normalizes its actions identically to the full-state run."""
+    out = dict(stats)
+    out["observation.state"] = {
+        name: ([v[d] for d in dims] if isinstance(v, list) and len(v) == 17 else v)
+        for name, v in stats["observation.state"].items()
+    }
     return out
 
 
@@ -192,20 +231,27 @@ class CorrectionFrames(torch.utils.data.Dataset):
 
 class MixedSampler(torch.utils.data.Sampler):
     """The training frames once and the correction frames `weight` times per pass, shuffled anew each
-    pass. `extra` indexes the concatenated dataset (already offset past the training frames)."""
+    pass. `extra` indexes the concatenated dataset (already offset past the training frames). A fractional
+    weight adds that fraction of the correction frames, drawn anew each pass without replacement, so the
+    correction share of a pass is extra * weight / (base + extra * weight) for any weight > 0."""
 
-    def __init__(self, base: list[int], extra: list[int], weight: int, seed: int = 42):
-        self.indices = list(base) + list(extra) * weight
+    def __init__(self, base: list[int], extra: list[int], weight: float, seed: int = 42):
+        whole = int(weight)
+        self.indices = list(base) + list(extra) * whole
+        self.extra, self.part = list(extra), round((weight - whole) * len(extra))
         self.seed, self.epoch = seed, 0
 
     def __len__(self) -> int:
-        return len(self.indices)
+        return len(self.indices) + self.part
 
     def __iter__(self):
         g = torch.Generator().manual_seed(self.seed + self.epoch)
         self.epoch += 1
-        for i in torch.randperm(len(self.indices), generator=g).tolist():
-            yield self.indices[i]
+        indices = self.indices
+        if self.part:
+            indices = indices + [self.extra[i] for i in torch.randperm(len(self.extra), generator=g)[:self.part].tolist()]
+        for i in torch.randperm(len(indices), generator=g).tolist():
+            yield indices[i]
 
 
 def frames_before_interventions(intervention, episode, n_before: int) -> np.ndarray:
@@ -228,13 +274,15 @@ def frames_before_interventions(intervention, episode, n_before: int) -> np.ndar
 
 
 def load_or_compute_stats(stats_path: Path, repo_id: str, dataset_dir: Path | None, video_backend: str,
-                          chunk_size: int, action_start: int = 0, episodes=None) -> dict:
+                          chunk_size: int, action_start: int = 0, episodes=None,
+                          actions: str = "tcp_relative") -> dict:
     if stats_path.exists():
         logger.info(f"Loading cached stats from {stats_path}")
         with open(stats_path) as f:
             return json.load(f)
     logger.info("No cached stats found — computing from training split (this takes a few minutes)...")
-    return compute_stats(repo_id, dataset_dir, stats_path, video_backend, chunk_size, action_start, episodes)
+    return compute_stats(repo_id, dataset_dir, stats_path, video_backend, chunk_size, action_start, episodes,
+                         actions)
 
 
 def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
@@ -272,7 +320,8 @@ def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
         return optimizer, scheduler
 
 
-def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None) -> None:
+def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None,
+              state_dims: list[int] | None = None, actions: str = "tcp_relative") -> Path:
     ckpt_dir = output_dir / "checkpoints" / f"{step:06d}"
     model_dir = ckpt_dir / "pretrained_model"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -295,6 +344,14 @@ def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: 
     # Save stats alongside the model so inference can reconstruct normalization
     with open(model_dir / "normalization_stats.json", "w") as f:
         json.dump(stats, f, indent=2)
+    if state_dims is not None:
+        # Which of the 17-D state's dimensions the policy sees, in order: inference must cut the same ones.
+        with open(model_dir / "state_dims.json", "w") as f:
+            json.dump({"of": 17, "dims": state_dims}, f)
+    if actions != "tcp_relative":
+        # What the policy reads and outputs: inference must not apply the TCP-relative transform to it.
+        with open(model_dir / "actions.json", "w") as f:
+            json.dump({"actions": actions}, f)
 
     # Save optimizer state
     torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
@@ -303,6 +360,7 @@ def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: 
 
     torch.save({"step": step}, ckpt_dir / "training_step.pt")
     logger.info(f"Checkpoint saved → {ckpt_dir}")
+    return ckpt_dir
 
 
 @torch.no_grad()
@@ -351,7 +409,7 @@ def evaluate(model, policy, dataloader, preprocessor, device, use_autocast: bool
 
 
 def train(args):
-    set_seed(42)
+    set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -367,6 +425,17 @@ def train(args):
                 f"validation {val_episodes or 'none'}")
 
     # ── stats ─────────────────────────────────────────────────────────────────
+    if args.init_from and args.vision_encoder:
+        raise SystemExit("--vision_encoder with --init_from: the checkpoint's encoder and image stats are kept")
+    # An update from a training checkpoint (checkpoints/NNNNNN, with its optimizer) continues that run: its weights and
+    # Adam state, no warmup by default, at --lr (a step up from the base's rate, say). A bare model folder or Hub model
+    # has no optimizer state, so the update starts a fresh optimizer with a warmup instead.
+    continue_from = Path(args.init_from) if args.init_from and is_training_checkpoint(args.init_from) else None
+    if continue_from is not None:
+        if args.lora_rank or args.schedule != "wsd":
+            raise SystemExit(f"--init_from {continue_from} continues a run: it needs --schedule wsd and no --lora_rank")
+        args.init_from = str(continue_from / "pretrained_model")
+        logger.info(f"Continuing the run of {continue_from}: its weights and optimizer state")
     if args.init_from:
         # The checkpoint's own config and stats: new stats would shift what its inputs mean.
         from lerobot.configs.policies import PreTrainedConfig
@@ -381,17 +450,55 @@ def train(args):
     else:
         chunk_size = args.chunk_size or DEFAULT_CHUNK_SIZE[args.policy_type]
         policy_cfg = build_policy_config(args.policy_type, chunk_size)
+        if args.vision_cross_attention:
+            if args.policy_type != "multi_task_dit":
+                raise SystemExit("--vision_cross_attention: Multi-Task DiT only")
+            policy_cfg.vision_cross_attention = True
+            policy_cfg.vision_token_layer = args.vision_token_layer
+        if args.vision_encoder:
+            if args.policy_type != "multi_task_dit":
+                raise SystemExit("--vision_encoder: Multi-Task DiT only")
+            VISION_RECIPES[args.vision_encoder].apply(policy_cfg)
+            logger.info(f"Vision encoder: {args.vision_encoder} {VISION_RECIPES[args.vision_encoder]}")
         action_offsets = list(policy_cfg.action_delta_indices)
         # TCP-relative action stats depend on the horizon (later steps drift further from the
         # current pose) and on where the window starts, so the cache is keyed by both.
         start_tag = f"_start{action_offsets[0]}" if action_offsets[0] != 0 else ""
         # The cache is keyed by the training episodes too: stats from another split must not be reused.
         split_tag = hashlib.sha1(",".join(map(str, train_episodes)).encode()).hexdigest()[:8]
+        actions_tag = "" if args.actions == "tcp_relative" else f"_{args.actions}"
         stats_path = (Path(__file__).parent /
                       f"stats_{args.dataset_repo_id.split('/')[-1]}_chunk{chunk_size}{start_tag}"
-                      f"_ep{len(train_episodes)}-{split_tag}.json")
+                      f"_ep{len(train_episodes)}-{split_tag}{actions_tag}.json")
         stats_json = load_or_compute_stats(stats_path, args.dataset_repo_id, dataset_dir, args.video_backend,
-                                           chunk_size, action_offsets[0], train_episodes)
+                                           chunk_size, action_offsets[0], train_episodes, args.actions)
+    state_dims = parse_state_dims(args.state_dims)
+    if args.actions == "raw" and state_dims is not None:
+        raise SystemExit("--state_dims index the 17-D TCP-relative state; --actions raw keeps the dataset's state")
+    if args.init_from:
+        actions_file = Path(args.init_from) / "actions.json"
+        trained = json.loads(actions_file.read_text())["actions"] if actions_file.exists() else "tcp_relative"
+        if trained != args.actions:
+            raise SystemExit(f"--actions {args.actions}: {args.init_from} was trained on {trained} actions")
+        if state_dims is not None:
+            raise SystemExit("--state_dims with --init_from: the checkpoint's state layout is fixed")
+        # A state-ablation checkpoint: its saved stats are already cut, so only the data must be cut the same way.
+        dims_file = Path(args.init_from) / "state_dims.json"
+        if dims_file.exists():
+            state_dims = json.loads(dims_file.read_text())["dims"]
+            logger.info(f"State dims of {args.init_from}: {state_dims} of 17")
+    elif state_dims is not None:
+        # The cache holds the full 17-D stats; only the state's are cut, the action's stay as computed.
+        stats_json = select_state_stats(stats_json, state_dims)
+        logger.info(f"State dims kept: {state_dims} of 17")
+    if args.vision_encoder and VISION_RECIPES[args.vision_encoder].pretraining_stats:
+        # Normalize images as the encoder was pretrained (ABC-DiT), not by this dataset's colours. The stats
+        # are saved with every checkpoint, so inference normalizes the same way.
+        mean, std = pixel_stats(policy_cfg.vision_encoder_type)
+        stats_json = dict(stats_json)
+        for key in [k for k in stats_json if k.startswith("observation.images.")]:
+            stats_json[key] = {**stats_json[key], "mean": [[[m]] for m in mean], "std": [[[s]] for s in std]}
+        logger.info(f"Image normalization: {policy_cfg.vision_encoder_type} pretraining stats {mean} {std}")
     tensor_stats = _json_stats_to_tensors(stats_json, device)
 
     # ── dataset ───────────────────────────────────────────────────────────────
@@ -413,7 +520,8 @@ def train(args):
         # Ship uint8 frames from DataLoader workers (4x less IPC than float32); converted on GPU below.
         return_uint8=True,
     )
-    train_dataset = CupToContainerDataset(base_train, stats_json, cameras=args.cameras)
+    train_dataset = CupToContainerDataset(base_train, stats_json, cameras=args.cameras, state_dims=state_dims,
+                                          actions=args.actions)
     logger.info(f"Cameras: {train_dataset.meta.camera_keys}")
     logger.info(f"Training frames: {len(train_dataset)}")
 
@@ -434,16 +542,25 @@ def train(args):
             base = LeRobotDataset(repo_id=args.corrections_repo_id, root=args.corrections_dir,
                                   delta_timestamps=delta_timestamps, episodes=episodes,
                                   video_backend=args.video_backend, return_uint8=True)
-            frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras), image_shapes, extra)
+            frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras, state_dims=state_dims,
+                                                            actions=args.actions), image_shapes, extra)
             return base, frames
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
         corrections = (corr_base, corr_train_episodes)
         logger.info(f"Correction frames: {len(corr_frames)} (episodes {corr_train_episodes}, "
                     f"sampled {args.corrections_weight}x), validation episodes {corr_val_episodes}")
-        train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
+        if args.pcgrad:
+            train_set = torch.utils.data.ConcatDataset([Tagged(train_dataset, 0), Tagged(corr_frames, 1)])
+        else:
+            train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
     else:
         train_set = train_dataset
+    if args.augment == "abc":
+        augment = ABCAugment(list(train_dataset.meta.camera_keys), geometric=args.augment_geometric)
+        train_set = Augmented(train_set, augment)
+        logger.info(f"Augmentation: ABC colour jitter on {augment.cameras}, rotation and crop on "
+                    f"{sorted(augment.geometric) or 'none'}")
 
     # ── policy ────────────────────────────────────────────────────────────────
     logger.info(f"Creating {args.policy_type} policy")
@@ -474,8 +591,9 @@ def train(args):
     if args.lora_rank:
         from torch.optim.lr_scheduler import CosineAnnealingLR
 
-        optimizer = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.0)
-        scheduler = CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=args.lr * 0.1)
+        lr = args.lr or 1e-4
+        optimizer = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=lr, weight_decay=0.0)
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=lr * 0.1)
     else:
         if args.warmup_steps is not None:
             # Warm starts: the checkpoint's schedule ended near zero, so ramp back up instead of jumping.
@@ -483,7 +601,30 @@ def train(args):
                 raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
             policy.config.scheduler_warmup_steps = args.warmup_steps
             logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
+        for flag, field, value in (("--vision_lr_multiplier", "vision_encoder_lr_multiplier", args.vision_lr_multiplier),
+                                   ("--weight_decay", "optimizer_weight_decay", args.weight_decay),
+                                   ("--adam_betas", "optimizer_betas", tuple(args.adam_betas) if args.adam_betas else None)):
+            if value is None:
+                continue
+            if not hasattr(policy.config, field):
+                raise SystemExit(f"{flag}: {args.policy_type} has no {field}")
+            setattr(policy.config, field, value)
+            logger.info(f"{field}: {value}")
+        if args.lr is not None:
+            if not hasattr(policy.config, "optimizer_lr"):
+                raise SystemExit(f"--lr: {args.policy_type} has no optimizer_lr")
+            policy.config.optimizer_lr = args.lr
+            logger.info(f"Peak learning rate: {args.lr}")
         optimizer, scheduler = build_optimizer(args.policy_type, policy, args.steps)
+        if continue_from is not None:
+            continue_optimizer(optimizer, continue_from, device)
+        if args.schedule == "wsd":
+            # The preset's param groups and their lr ratios are kept; only the schedule changes.
+            warmup = args.warmup_steps if args.warmup_steps is not None else 0
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(warmup))
+            branch = f"{args.decay_frac:.0%} of their step" if args.decay_frac else f"{args.decay_steps} steps"
+            branch += f", {args.decay_shape}"
+            logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {branch} at {args.decay_at}")
 
     # ── sampler & dataloader ──────────────────────────────────────────────────
     ep_meta = base_train.meta.episodes
@@ -493,7 +634,7 @@ def train(args):
         episode_indices_to_use=train_episodes,
         drop_n_last_frames=getattr(policy_cfg, "drop_n_last_frames", 0),
         shuffle=True,
-        seed=42,
+        seed=args.seed,
         # Episode-filtered datasets are indexed relatively (0..len-1), not by absolute frame index.
         absolute_to_relative_idx=base_train.absolute_to_relative_idx,
     )
@@ -516,7 +657,7 @@ def train(args):
                         f"out the policy's {int(skip.sum())} frames in the {args.corrections_skip_before} s before "
                         f"each intervention ({int(np.asarray(columns['intervention']).sum())} intervention frames)")
         sampler = MixedSampler(sampler.indices, [len(train_dataset) + i for i in corr_indices],
-                               args.corrections_weight)
+                               args.corrections_weight, seed=args.seed)
     collate_fn = lerobot_collate_fn if train_dataset.meta.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         train_set,
@@ -542,7 +683,8 @@ def train(args):
             video_backend=args.video_backend,
             return_uint8=True,
         )
-        val_dataset = CupToContainerDataset(base_val, stats_json, cameras=args.cameras)
+        val_dataset = CupToContainerDataset(base_val, stats_json, cameras=args.cameras, state_dims=state_dims,
+                                            actions=args.actions)
         logger.info(f"Validation frames: {len(val_dataset)} (episodes {val_episodes})")
         val_workers = min(4, args.num_workers)
         val_dataloader = torch.utils.data.DataLoader(
@@ -615,37 +757,109 @@ def train(args):
 
     # ── training loop ─────────────────────────────────────────────────────────
     policy.train()
-    dl_iter = iter(dataloader)
+    dl_iter = [iter(dataloader)]  # a list, so next_batch can start a new pass
     recent_losses = []
+    recent_cos = []  # PCGrad: cosine of the base and extra gradients, per step with both sources
     t_start = time.perf_counter()
 
-    for step in range(1, args.steps + 1):
-        try:
-            batch = next(dl_iter)
-        except StopIteration:
-            dl_iter = iter(dataloader)
-            batch = next(dl_iter)
+    learn_params = [p for p in policy.parameters() if p.requires_grad]
 
+    def next_batch():
+        try:
+            batch = next(dl_iter[0])
+        except StopIteration:
+            dl_iter[0] = iter(dataloader)
+            batch = next(dl_iter[0])
         # uint8 images → float32 [0, 1], converted on the GPU
         for k in list(batch.keys()):
             if "image" in k and batch[k].dtype == torch.uint8:
                 batch[k] = batch[k].to(device, non_blocking=True).to(torch.float32) / 255.0
+        return batch
 
+
+    if args.fisher_out:
+        # Diagonal empirical Fisher of the training loss on this data at the loaded weights: the mean squared
+        # gradient per parameter over --fisher_batches batches, no optimizer step. Small batches keep it close
+        # to the per-sample Fisher. sum(F * (theta_new - theta)^2) / 2 then estimates how much an update to
+        # theta_new raises this data's loss (the EWC penalty, Kirkpatrick et al. 2017).
+        from safetensors.torch import save_file
+
+        policy.eval()  # no dropout: the gradient of the loss itself
+        named = [(n, p) for n, p in policy.named_parameters() if p.requires_grad]
+        fisher = {n: torch.zeros_like(p, dtype=torch.float32) for n, p in named}
+        total = 0.0
+        for _ in range(args.fisher_batches):
+            batch = next_batch()
+            batch.pop(SOURCE_KEY, None)
+            batch = preprocessor(batch)
+            policy.zero_grad(set_to_none=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+                loss, _ = model(batch)
+            loss.backward()
+            total += loss.item()
+            for n, p in named:
+                if p.grad is not None:
+                    fisher[n] += p.grad.detach().float() ** 2
+        fisher = {n: (f / args.fisher_batches).cpu().contiguous() for n, f in fisher.items()}
+        Path(args.fisher_out).parent.mkdir(parents=True, exist_ok=True)
+        save_file(fisher, args.fisher_out)
+        logger.info(f"Fisher over {args.fisher_batches} batches of {args.batch_size} (mean loss "
+                    f"{total / args.fisher_batches:.4f}) -> {args.fisher_out}")
+        return
+
+    # Every save leaves this machine as soon as it is written (ckpt_sync.py); off only for smoke runs.
+    sync = None if args.no_ckpt_push else CheckpointSync.for_run(output_dir, args.ckpt_repo_id)
+    if sync is not None:
+        logger.info(f"Checkpoints push to {sync.repo_id}")
+
+    def save(step, root, sched):
+        ckpt = save_ckpt(policy, optimizer, sched, step, root, stats_json, plain, state_dims, args.actions)
+        if sync is not None:
+            sync.push(ckpt)
+
+    def train_step(batch):
+        """One optimizer step on `batch` (the schedule and EMA are stepped by the caller)."""
+        source = batch.pop(SOURCE_KEY, None)
         batch = preprocessor(batch)
-
         optimizer.zero_grad(set_to_none=True)
-        # bf16 autocast needs no loss scaling (unlike fp16), so there is no GradScaler.
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
-            loss, output_dict = model(batch)
-        loss.backward()
+        if source is not None:
+            batch[SOURCE_KEY] = source
+            loss, output_dict = pcgrad_backward(model, batch, learn_params, use_autocast)
+        else:
+            # bf16 autocast needs no loss scaling (unlike fp16), so there is no GradScaler.
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+                loss, output_dict = model(batch)
+            loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), args.grad_clip)
         optimizer.step()
+        return loss, output_dict
+
+    if args.decay_from:
+        # Only decay branches, each from a saved stable checkpoint (weights, optimizer state, step), as the
+        # training loop branches them; saved under OUTPUT/decayed as they would have been.
+        for ckpt in args.decay_from:
+            step = load_stable_checkpoint(policy, optimizer, ckpt, device)
+            length = round(args.decay_frac * step) if args.decay_frac else args.decay_steps
+            end = step + length
+            logger.info(f"decay branch of {ckpt} (step {step}) to step {end}")
+            DecayBranch(policy, optimizer, length, args.decay_shape).run(
+                lambda: train_step(next_batch()),
+                lambda: save(end, output_dir / "decayed", None))
+        logger.info("Decay branches complete.")
+        return
+
+    for step in range(1, args.steps + 1):
+        batch = next_batch()
+
+        loss, output_dict = train_step(batch)
         if scheduler is not None:
             scheduler.step()
         if ema is not None:
             ema.step(policy.parameters())
 
         recent_losses.append(loss.item())
+        if isinstance(output_dict, dict) and "grad_cos" in output_dict:
+            recent_cos.append(output_dict["grad_cos"])
 
         if step % args.log_freq == 0:
             avg_loss = sum(recent_losses) / len(recent_losses)
@@ -655,7 +869,10 @@ def train(args):
             sps = step / elapsed
             logger.info(f"step {step:6d}/{args.steps}  loss={avg_loss:.4f}  "
                         f"lr={lr:.2e}  {sps:.1f} steps/s  "
-                        f"eta={((args.steps - step) / sps / 3600):.1f}h")
+                        f"eta={((args.steps - step) / sps / 3600):.1f}h" +
+                        (f"  grad_cos={np.mean(recent_cos):.3f} conflict={np.mean(np.array(recent_cos) < 0):.2f}"
+                         if recent_cos else ""))
+            recent_cos.clear()
             if use_wandb:
                 extra = ({f"train/{k}": v for k, v in output_dict.items() if isinstance(v, (int, float))}
                          if isinstance(output_dict, dict) else {})
@@ -667,7 +884,9 @@ def train(args):
             if ema is not None:
                 ema.store(policy.parameters())
                 ema.copy_to(policy.parameters())
-            plan_samples = args.val_plan_samples if args.policy_type == "multi_task_dit" else 0
+            # Plan error is a TCP position error in mm: raw actions (joints, say) have no such first three dims.
+            plan_samples = (args.val_plan_samples
+                            if args.policy_type == "multi_task_dit" and args.actions == "tcp_relative" else 0)
             val_metrics = evaluate(model, policy, val_dataloader, preprocessor, device, use_autocast, postprocessor,
                                    plan_samples, args.val_plan_stride)
             if ema is not None:
@@ -698,9 +917,19 @@ def train(args):
             if ema is not None:
                 ema.store(policy.parameters())
                 ema.copy_to(policy.parameters())
-            save_ckpt(policy, optimizer, scheduler, step, output_dir, stats_json, plain)
+            save(step, output_dir, scheduler)
             if ema is not None:
                 ema.restore(policy.parameters())
+
+        if step in args.decay_at:
+            length = round(args.decay_frac * step) if args.decay_frac else args.decay_steps
+            end = step + length
+            logger.info(f"step {step:6d}  decay branch to step {end}")
+            DecayBranch(policy, optimizer, length, args.decay_shape).run(
+                lambda: train_step(next_batch()),
+                lambda: save(end, output_dir / "decayed", None))
+            if use_wandb:
+                wandb.log({"decay/branch_end": end}, step=step)
 
     # ── push final checkpoint ─────────────────────────────────────────────────
     if args.hub_repo_id:
@@ -719,6 +948,12 @@ def train(args):
 
     if use_wandb:
         wandb.finish()
+    if sync is not None:
+        failed = sync.close()
+        if failed:
+            # A checkpoint that never left this machine is a failed run: scratch and pods do not keep it.
+            raise SystemExit(f"CHECKPOINT PUSH FAILED to {sync.repo_id}, only in {output_dir}: {failed}")
+        logger.info(f"All checkpoints pushed to {sync.repo_id}")
     logger.info("Training complete.")
 
 
@@ -750,36 +985,104 @@ def parse_args():
     p.add_argument("--val_plan_stride", type=int, default=5, help="Sample plans on every Nth held-out frame")
     p.add_argument("--num_workers", type=int, default=8)
     p.add_argument("--hub_repo_id", type=str, default=None)
+    p.add_argument("--ckpt_repo_id", default=None,
+                   help="Hub model repo every checkpoint (and decay branch) is pushed to, whole, as it is saved "
+                        "(default: ACCOUNT/<output dir name>_ckpt)")
+    p.add_argument("--no_ckpt_push", action="store_true",
+                   help="Keep checkpoints only in --output_dir: smoke runs, never real ones")
     p.add_argument("--wandb_project", type=str, default=None)
     p.add_argument("--wandb_entity", type=str, default=None)
     p.add_argument("--wandb_name", type=str, default=None, help="W&B run name (default: the output directory)")
     p.add_argument("--warmup_steps", type=int, default=None,
-                   help="Learning-rate warmup steps (default: the policy config's, the checkpoint's with --init_from)")
+                   help="Learning-rate warmup steps (default: the policy config's, the checkpoint's with --init_from; "
+                        "none when --init_from is a training checkpoint, whose run continues)")
     p.add_argument("--wandb_group", type=str, default=None, help="W&B group, to show related runs together")
     p.add_argument("--wandb_tags", type=str, nargs="*", default=None, help="W&B tags")
     p.add_argument("--probe_frames", type=int, default=0,
                    help="Training frames per data source scored every --val_freq steps (0: off)")
     p.add_argument("--val_episodes", type=int, nargs="*", default=[],
                    help="Episodes held out for validation loss (default: none, every episode trains)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="Seed of the weights' init, the sampling order and the noise; a run's replicates differ only here")
     p.add_argument("--train_episodes", type=int, default=None,
                    help="Train on only the first N non-validation episodes (default: all of them)")
+    p.add_argument("--vision_encoder", choices=sorted(VISION_RECIPES), default=None,
+                   help="Multi-Task DiT vision recipe from vision_encoders.VISION_RECIPES (default: the config's, clip)")
+    p.add_argument("--vision_lr_multiplier", type=float, default=None,
+                   help="Override the recipe's vision encoder lr, as a fraction of --lr (clip 0.1, dinov3 1.0)")
+    p.add_argument("--augment", choices=["none", "abc"], default="none",
+                   help="abc: ABC-DiT's colour jitter on every camera during training")
+    p.add_argument("--augment_geometric", nargs="*", default=[],
+                   help="With --augment abc: cameras also rotated +-5 degrees and cropped to 95%% (ABC: the scene camera)")
+    p.add_argument("--weight_decay", type=float, default=None, help="AdamW weight decay (ABC-DiT: 0.01)")
+    p.add_argument("--adam_betas", type=float, nargs=2, default=None, help="AdamW betas (ABC-DiT: 0.9 0.95)")
+    p.add_argument("--vision_cross_attention", action="store_true",
+                   help="Multi-Task DiT: cross-attend from the actions to every vision encoder token")
+    p.add_argument("--vision_token_layer", type=int, default=-1,
+                   help="Vision encoder hidden layer of those tokens: -1 last, -2 penultimate")
     p.add_argument("--init_from", default=None,
-                   help="A trained checkpoint (pretrained_model dir) to fine-tune: its config and stats are kept")
+                   help="The model to update: its config and stats are kept. A training checkpoint "
+                        "(OUTPUT/checkpoints/NNNNNN) continues that run (optimizer state, no warmup, --lr); a "
+                        "pretrained_model folder or Hub model starts a fresh optimizer with a warmup")
     p.add_argument("--lora_rank", type=int, default=0,
                    help="Train only LoRA of this rank on the Multi-Task DiT's denoiser (0: off)")
     p.add_argument("--lora_alpha", type=float, default=None, help="LoRA alpha (default: the rank)")
-    p.add_argument("--lr", type=float, default=1e-4, help="Learning rate with --lora_rank")
+    p.add_argument("--lr", type=float, default=None,
+                   help="Peak learning rate (default: 1e-4 with --lora_rank, else the policy preset's)")
+    p.add_argument("--schedule", choices=["preset", "wsd"], default="preset",
+                   help="preset: the policy's own (DiT: cosine over --steps); wsd: warmup then constant, with "
+                        "--decay_at branches")
+    p.add_argument("--decay_at", type=int, nargs="*", default=[],
+                   help="With --schedule wsd: steps from which a --decay_steps linear decay to zero is branched off "
+                        "and saved under OUTPUT/decayed/checkpoints/STEP+DECAY_STEPS; the stable run goes on")
+    p.add_argument("--decay_steps", type=int, default=500, help="Length of each --decay_at branch")
+    p.add_argument("--decay_from", nargs="*", default=[],
+                   help="Instead of training: from each of these saved checkpoints (OUTPUT/checkpoints/NNNNNN, "
+                        "with optimizer.pt), run only its decay branch (--decay_frac or --decay_steps, "
+                        "--decay_shape), saved under --output_dir/decayed. The data and policy flags must match "
+                        "the run that saved them.")
+    p.add_argument("--decay_shape", choices=["linear", "1-sqrt"], default="linear",
+                   help="Shape of each --decay_at branch: 1-sqrt beats linear (Hagele et al. 2024)")
+    p.add_argument("--fisher_out", default=None,
+                   help="Instead of training: save the diagonal empirical Fisher of the loss on this data at the "
+                        "loaded weights (safetensors, one tensor per parameter) and exit")
+    p.add_argument("--fisher_batches", type=int, default=256, help="--fisher_out: batches averaged")
+    p.add_argument("--decay_frac", type=float, default=None,
+                   help="Instead of --decay_steps: each branch this fraction of its start step long (0.1: a "
+                        "cooldown of 10%% of the training before it, which matches cosine; Hagele et al. 2024, "
+                        "arXiv 2405.18392)")
+    p.add_argument("--pcgrad", action="store_true",
+                   help="PCGrad between the dataset's and the extra (--corrections_repo_id) frames' losses")
     p.add_argument("--corrections_repo_id", default=None,
                    help="Correction episodes recorded on the robot, trained beside the dataset")
     p.add_argument("--corrections_dir", default=None, help="Local root of the corrections dataset")
     p.add_argument("--corrections_skip_before", type=float, default=0.0,
                    help="Seconds of the policy's own frames before each intervention left out of training (needs an "
                         "'intervention' column; 0: off)")
-    p.add_argument("--corrections_weight", type=int, default=1,
+    p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
+    p.add_argument("--actions", choices=ACTIONS, default="tcp_relative",
+                   help="tcp_relative: one arm's 15-D state and 8-D absolute TCP goals, as a 17-D state and 7-D "
+                        "TCP-relative actions (CupToContainer); raw: state and actions as the dataset stores them")
+    p.add_argument("--state_dims", default=None,
+                   help="Keep only these of the 17 state dims, e.g. '0-9' (TCP pose + gripper) or '9' (gripper); "
+                        "0-2 tcp.xyz, 3-8 R_tcp cols, 9 gripper, 10-16 joints (default: all 17)")
     p.add_argument("--corrections_val_episodes", type=int, nargs="*", default=[],
                    help="Correction episodes held out for validation (default: none, every one trains)")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.schedule == "wsd" and args.lora_rank:
+        p.error("--schedule wsd: full fine-tunes only, not with --lora_rank")
+    if args.decay_frac is not None and not 0 < args.decay_frac < 1:
+        p.error("--decay_frac must be in (0, 1)")
+    if args.decay_at and args.schedule != "wsd":
+        p.error("--decay_at needs --schedule wsd")
+    if args.decay_at and args.ema_power is not None:
+        p.error("--decay_at: the branches do not step the EMA")
+    if args.pcgrad and not args.corrections_repo_id:
+        p.error("--pcgrad needs an extra dataset (--corrections_repo_id)")
+    if args.pcgrad and (args.lora_rank or args.ema_power is not None or args.compile):
+        p.error("--pcgrad: full fine-tunes without --ema_power or --compile")
+    return args
 
 
 if __name__ == "__main__":

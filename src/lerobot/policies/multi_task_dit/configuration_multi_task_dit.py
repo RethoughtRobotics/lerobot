@@ -68,17 +68,25 @@ class MultiTaskDiTConfig(PreTrainedConfig):
     use_rope: bool = True  # Use Rotary Position Embedding
     rope_base: float = 10000.0  # RoPE base frequency
 
-    # Vision Encoder (CLIP)
-    vision_encoder_name: str = "openai/clip-vit-base-patch16"  # HuggingFace CLIP model
+    # Vision encoder: a vision_encoders.VISION_ENCODERS type ("clip", "hf_vit") and its Hugging Face model
+    vision_encoder_type: str = "clip"
+    vision_encoder_name: str = "openai/clip-vit-base-patch16"
     use_separate_rgb_encoder_per_camera: bool = False  # Separate encoder per camera view
     vision_encoder_lr_multiplier: float = 0.1  # LR multiplier for vision encoder
     image_resize_shape: tuple[int, int] | None = None  # Resize images before crop
+    image_resize_pad: bool = False  # Resize keeping the aspect ratio and pad the rest (ABC-DiT), not stretch
     image_crop_shape: tuple[int, int] | None = (224, 224)  # Crop shape (CLIP default)
     image_crop_is_random: bool = True  # Random crop during training, center at inference
     # Training-only camera feature dropout by image key, e.g. {"observation.images.third_eye": 0.3}.
     # Per sample, the same keep/drop choice is applied across observation steps, and at least one
     # camera is always kept.
     camera_dropout: dict[str, float] = field(default_factory=dict)
+    # Cross-attend from the action tokens to every CLIP token (CLS and patches) of every camera and
+    # observation step. The conditioning vector, CLS included, is kept alongside this.
+    vision_cross_attention: bool = False
+    # CLIP hidden layer the tokens come from: -1 last, -2 penultimate. CLIP's training loss acts only on
+    # the final CLS output, so LLaVA reads its patch features from -2 (Liu et al., 2023).
+    vision_token_layer: int = -1
 
     # Text Encoder (CLIP)
     text_encoder_name: str = "openai/clip-vit-base-patch16"  # HuggingFace CLIP model
@@ -131,13 +139,16 @@ class MultiTaskDiTConfig(PreTrainedConfig):
             raise ValueError("num_heads must be positive")
         if self.hidden_dim % self.num_heads != 0:
             raise ValueError("hidden_dim must be divisible by num_heads")
+        if self.vision_token_layer >= 0:
+            raise ValueError("vision_token_layer counts from the last layer, so it must be negative")
         if not (0.0 <= self.dropout <= 1.0):
             raise ValueError("dropout must be between 0.0 and 1.0")
 
         # Vision encoder validation
-        if "clip" not in self.vision_encoder_name.lower():
+        if self.vision_encoder_type == "clip" and "clip" not in self.vision_encoder_name.lower():
             raise ValueError(
-                f"vision_encoder_name must be a CLIP model (contain 'clip'), got '{self.vision_encoder_name}'"
+                f"vision_encoder_type 'clip' needs a CLIP model (name containing 'clip'), got "
+                f"'{self.vision_encoder_name}'"
             )
         if (
             self.image_resize_shape
