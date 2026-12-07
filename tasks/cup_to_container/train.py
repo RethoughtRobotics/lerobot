@@ -321,7 +321,8 @@ def build_optimizer(policy_type: str, policy: torch.nn.Module, steps: int):
 
 
 def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: dict, plain=None,
-              state_dims: list[int] | None = None, actions: str = "tcp_relative") -> Path:
+              state_dims: list[int] | None = None, actions: str = "tcp_relative",
+              trained_on: dict | None = None) -> Path:
     ckpt_dir = output_dir / "checkpoints" / f"{step:06d}"
     model_dir = ckpt_dir / "pretrained_model"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -352,6 +353,11 @@ def save_ckpt(policy, optimizer, scheduler, step: int, output_dir: Path, stats: 
         # What the policy reads and outputs: inference must not apply the TCP-relative transform to it.
         with open(model_dir / "actions.json", "w") as f:
             json.dump({"actions": actions}, f)
+
+    if trained_on is not None:
+        # The datasets and their task prompts: a language-conditioned policy only knows these exact strings.
+        with open(model_dir / "trained_on.json", "w") as f:
+            json.dump(trained_on, f, indent=2)
 
     # Save optimizer state
     torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
@@ -548,6 +554,9 @@ def train(args):
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
         corrections = (corr_base, corr_train_episodes)
+    trained_on = {"datasets": [args.dataset_repo_id] + ([args.corrections_repo_id] if corrections else []),
+                  "tasks": sorted(set(base_train.meta.tasks.index)
+                                  | (set(corr_base.meta.tasks.index) if corrections else set()))}
         logger.info(f"Correction frames: {len(corr_frames)} (episodes {corr_train_episodes}, "
                     f"sampled {args.corrections_weight}x), validation episodes {corr_val_episodes}")
         if args.pcgrad:
@@ -813,7 +822,8 @@ def train(args):
         logger.info(f"Checkpoints push to {sync.repo_id}")
 
     def save(step, root, sched):
-        ckpt = save_ckpt(policy, optimizer, sched, step, root, stats_json, plain, state_dims, args.actions)
+        ckpt = save_ckpt(policy, optimizer, sched, step, root, stats_json, plain, state_dims, args.actions,
+                         trained_on)
         if sync is not None:
             sync.push(ckpt)
 
