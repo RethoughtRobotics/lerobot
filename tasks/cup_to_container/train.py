@@ -554,9 +554,6 @@ def train(args):
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
         corrections = (corr_base, corr_train_episodes)
-    trained_on = {"datasets": [args.dataset_repo_id] + ([args.corrections_repo_id] if corrections else []),
-                  "tasks": sorted(set(base_train.meta.tasks.index)
-                                  | (set(corr_base.meta.tasks.index) if corrections else set()))}
         logger.info(f"Correction frames: {len(corr_frames)} (episodes {corr_train_episodes}, "
                     f"sampled {args.corrections_weight}x), validation episodes {corr_val_episodes}")
         if args.pcgrad:
@@ -816,6 +813,10 @@ def train(args):
                     f"{total / args.fisher_batches:.4f}) -> {args.fisher_out}")
         return
 
+    # The datasets and prompts this policy learns, saved with every model (save_ckpt).
+    trained_on = {"datasets": [args.dataset_repo_id] + ([args.corrections_repo_id] if corrections else []),
+                  "tasks": sorted(set(base_train.meta.tasks.index)
+                                  | (set(corr_base.meta.tasks.index) if corrections else set()))}
     # Every save leaves this machine as soon as it is written (ckpt_sync.py); off only for smoke runs.
     sync = None if args.no_ckpt_push else CheckpointSync.for_run(output_dir, args.ckpt_repo_id)
     if sync is not None:
