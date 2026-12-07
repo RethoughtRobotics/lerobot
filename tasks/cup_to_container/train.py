@@ -48,7 +48,7 @@ from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.random_utils import set_seed
 
-from augment import ABCAugment, Augmented
+from augment import ABCAugment
 from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
@@ -556,11 +556,11 @@ def train(args):
             train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
     else:
         train_set = train_dataset
+    augment = None
     if args.augment == "abc":
         augment = ABCAugment(list(train_dataset.meta.camera_keys), geometric=args.augment_geometric)
-        train_set = Augmented(train_set, augment)
-        logger.info(f"Augmentation: ABC colour jitter on {augment.cameras}, rotation and crop on "
-                    f"{sorted(augment.geometric) or 'none'}")
+        logger.info(f"Augmentation (on the GPU, per batch): ABC colour jitter on {augment.cameras}, rotation and "
+                    f"crop on {sorted(augment.geometric) or 'none'}")
 
     # ── policy ────────────────────────────────────────────────────────────────
     logger.info(f"Creating {args.policy_type} policy")
@@ -774,7 +774,7 @@ def train(args):
         for k in list(batch.keys()):
             if "image" in k and batch[k].dtype == torch.uint8:
                 batch[k] = batch[k].to(device, non_blocking=True).to(torch.float32) / 255.0
-        return batch
+        return augment(batch) if augment is not None else batch
 
 
     if args.fisher_out:
