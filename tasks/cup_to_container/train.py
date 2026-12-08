@@ -975,7 +975,9 @@ def parse_args():
     p.add_argument("--dataset_dir", default=None,
                    help="Local dataset root; defaults to the HF cache (downloads if missing)")
     p.add_argument("--video_backend", choices=["torchcodec", "pyav"], default="torchcodec")
-    p.add_argument("--compile", action="store_true", help="torch.compile the policy (ABC-style)")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
+                   help="torch.compile the policy (default; --no-compile to turn off): 1.65x the steps/s of a DINOv3 "
+                        "DiT on an H200 (4.3 against 2.6), the first steps slower while it compiles")
     p.add_argument("--precision", choices=["bf16", "fp32"], default="bf16")
     p.add_argument("--grad_clip", type=float, default=10.0, help="Max grad norm (VITA upstream: 1.0)")
     p.add_argument("--ema_power", type=float, default=None,
@@ -1092,7 +1094,7 @@ def parse_args():
     if args.pcgrad and not args.corrections_repo_id:
         p.error("--pcgrad needs an extra dataset (--corrections_repo_id)")
     if args.pcgrad and (args.lora_rank or args.ema_power is not None or args.compile):
-        p.error("--pcgrad: full fine-tunes without --ema_power or --compile")
+        p.error("--pcgrad: full fine-tunes without --ema_power or compiling (add --no-compile)")
     return args
 
 
