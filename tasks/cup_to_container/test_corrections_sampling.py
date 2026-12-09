@@ -4,9 +4,16 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from train import frames_before_interventions, intervention_mask  # noqa: E402
+from train import (  # noqa: E402
+    CorrectionFrames,
+    FullChunks,
+    frames_before_interventions,
+    intervention_mask,
+    share_weight,
+)
 
 
 def test_intervention_mask_keeps_only_driven_frames():
@@ -21,3 +28,36 @@ def test_intervention_mask_is_disjoint_from_the_skipped_policy_frames():
     intervention = [0, 0, 0, 1, 1, 0, 0]
     skip = frames_before_interventions(intervention, [0] * 7, 2)
     assert not (skip & intervention_mask(intervention)).any()
+
+
+class _Frames(torch.utils.data.Dataset):
+    """Stand-in for a wrapped correction episode: chunk steps 0..3, a person drove steps 0 and 1."""
+
+    meta = None
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, idx):
+        return {"action": torch.zeros(4, 2), "action_is_pad": torch.tensor([False, False, False, True]),
+                "intervention": torch.tensor([[1.0], [1.0], [0.0], [0.0]]), "intervention_is_pad": torch.zeros(4)}
+
+
+def test_correction_frames_mask_the_policy_steps_and_drop_the_intervention_column():
+    sample = CorrectionFrames(_Frames(), {}, {"intervention"}, human_steps=True)[0]
+    assert sample["action_is_pad"].tolist() == [False, False, True, True]
+    assert "intervention" not in sample and "intervention_is_pad" not in sample
+
+
+def test_correction_frames_without_human_steps_keep_the_padding_mask():
+    sample = CorrectionFrames(_Frames(), {}, {"intervention"})[0]
+    assert sample["action_is_pad"].tolist() == [False, False, False, True]
+
+
+def test_full_chunks_count_every_step():
+    assert FullChunks(CorrectionFrames(_Frames(), {}, {"intervention"}))[0]["action_is_pad"].tolist() == [False] * 4
+
+
+def test_share_weight_gives_the_share():
+    w = share_weight(0.3, 131000, 11024)
+    assert abs(w * 11024 / (131000 + w * 11024) - 0.3) < 1e-9

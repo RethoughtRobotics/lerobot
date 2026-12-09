@@ -205,8 +205,11 @@ class CorrectionFrames(torch.utils.data.Dataset):
     shape, and the features the training dataset lacks (and their padding flags) dropped, so the two
     can share a batch."""
 
-    def __init__(self, dataset, image_shapes: dict, extra: set):
-        self.dataset, self.image_shapes = dataset, image_shapes
+    def __init__(self, dataset, image_shapes: dict, extra: set, human_steps: bool = False):
+        """`human_steps`: the loss counts only on the chunk steps a person drove (`intervention` loaded at the
+        action offsets), through the padding mask, so a chunk that runs past the hand-back learns nothing from
+        the policy's own actions after it."""
+        self.dataset, self.image_shapes, self.human_steps = dataset, image_shapes, human_steps
         self.drop = set(extra) | {f"{k}_is_pad" for k in extra}
         self.meta = dataset.meta
 
@@ -216,7 +219,10 @@ class CorrectionFrames(torch.utils.data.Dataset):
     def __getitem__(self, idx: int) -> dict:
         from torch.nn import functional as F
 
-        sample = {k: v for k, v in self.dataset[idx].items() if k not in self.drop}
+        raw = self.dataset[idx]
+        sample = {k: v for k, v in raw.items() if k not in self.drop}
+        if self.human_steps:
+            sample["action_is_pad"] = raw["action_is_pad"] | ~intervention_mask(raw["intervention"]).reshape(-1)
         for k, (h, w) in self.image_shapes.items():
             x = sample[k]
             if tuple(x.shape[-2:]) == (h, w):
@@ -227,6 +233,27 @@ class CorrectionFrames(torch.utils.data.Dataset):
                 flat = flat.round().clamp(0, 255).to(torch.uint8)
             sample[k] = flat.reshape(*x.shape[:-2], h, w)
         return sample
+
+
+class FullChunks(torch.utils.data.Dataset):
+    """The dataset with every chunk step in the loss (action_is_pad all False), as training without the padding
+    mask treats it; used beside CorrectionFrames(human_steps=True), which turns the mask on for the batch."""
+
+    def __init__(self, dataset):
+        self.dataset, self.meta = dataset, dataset.meta
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, idx: int) -> dict:
+        sample = self.dataset[idx]
+        sample["action_is_pad"] = torch.zeros_like(sample["action_is_pad"])
+        return sample
+
+
+def share_weight(share: float, n_base: int, n_extra: int) -> float:
+    """MixedSampler weight that makes the extra frames `share` of each pass: share = w e / (b + w e)."""
+    return share * n_base / ((1 - share) * n_extra)
 
 
 class MixedSampler(torch.utils.data.Sampler):
@@ -551,22 +578,28 @@ def train(args):
         # forked DataLoader workers inherit and corrupt each other through.
         extra = set(corr_meta.features) - set(base_train.meta.features)
 
+        corr_timestamps = delta_timestamps
+        if args.corrections_interventions_only:  # who drove each chunk step, for the loss mask
+            corr_timestamps = {**delta_timestamps, "intervention": delta_timestamps["action"]}
+
         def correction_set(episodes):
             base = LeRobotDataset(repo_id=args.corrections_repo_id, root=args.corrections_dir,
-                                  delta_timestamps=delta_timestamps, episodes=episodes,
+                                  delta_timestamps=corr_timestamps, episodes=episodes,
                                   video_backend=args.video_backend, return_uint8=True)
             frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras, state_dims=state_dims,
-                                                            actions=args.actions), image_shapes, extra)
+                                                            actions=args.actions), image_shapes, extra,
+                                      human_steps=args.corrections_interventions_only)
             return base, frames
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
         corrections = (corr_base, corr_train_episodes)
         logger.info(f"Correction frames: {len(corr_frames)} (episodes {corr_train_episodes}, "
                     f"sampled {args.corrections_weight}x), validation episodes {corr_val_episodes}")
+        demo_frames = FullChunks(train_dataset) if args.corrections_interventions_only else train_dataset
         if args.pcgrad:
-            train_set = torch.utils.data.ConcatDataset([Tagged(train_dataset, 0), Tagged(corr_frames, 1)])
+            train_set = torch.utils.data.ConcatDataset([Tagged(demo_frames, 0), Tagged(corr_frames, 1)])
         else:
-            train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
+            train_set = torch.utils.data.ConcatDataset([demo_frames, corr_frames])
     else:
         train_set = train_dataset
     augment = None
@@ -577,6 +610,10 @@ def train(args):
 
     # ── policy ────────────────────────────────────────────────────────────────
     logger.info(f"Creating {args.policy_type} policy")
+    if args.corrections_interventions_only:
+        if not hasattr(policy_cfg, "do_mask_loss_for_padding"):
+            raise SystemExit(f"--corrections_interventions_only: {args.policy_type} has no loss mask")
+        policy_cfg.do_mask_loss_for_padding = True  # the human chunk steps (CorrectionFrames, FullChunks)
     policy = make_policy(cfg=policy_cfg, ds_meta=train_dataset.meta)
     policy = policy.to(device)
     plain = None
@@ -665,7 +702,7 @@ def train(args):
             held = intervention_mask(corr_base.hf_dataset.with_format("numpy")["intervention"])
             corr_indices = [i for i in corr_indices if held[i]]
             logger.info(f"Correction frames sampled: the {len(corr_indices)} intervention frames of "
-                        f"{len(corr_sampler.indices)}")
+                        f"{len(corr_sampler.indices)}, the loss on the chunk steps a person drove")
         elif args.corrections_skip_before > 0:
             columns = corr_base.hf_dataset.with_format("numpy")
             n_before = round(args.corrections_skip_before * corr_base.meta.fps)
@@ -674,8 +711,12 @@ def train(args):
             logger.info(f"Correction frames sampled: {len(corr_indices)} of {len(corr_sampler.indices)}, leaving "
                         f"out the policy's {int(skip.sum())} frames in the {args.corrections_skip_before} s before "
                         f"each intervention ({int(np.asarray(columns['intervention']).sum())} intervention frames)")
-        sampler = MixedSampler(sampler.indices, [len(train_dataset) + i for i in corr_indices],
-                               args.corrections_weight, seed=args.seed)
+        weight = args.corrections_weight
+        if args.corrections_share is not None:
+            weight = share_weight(args.corrections_share, len(sampler.indices), len(corr_indices))
+            logger.info(f"Correction share {args.corrections_share}: each correction frame sampled {weight:.2f}x "
+                        f"per pass ({len(corr_indices)} beside {len(sampler.indices)} training frames)")
+        sampler = MixedSampler(sampler.indices, [len(train_dataset) + i for i in corr_indices], weight, seed=args.seed)
     collate_fn = lerobot_collate_fn if train_dataset.meta.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         train_set,
@@ -1085,8 +1126,10 @@ def parse_args():
                    help="Seconds of the policy's own frames before each intervention left out of training (needs an "
                         "'intervention' column; 0: off)")
     p.add_argument("--corrections_interventions_only", action="store_true",
-                   help="Train on the correction episodes' intervention frames only, not the policy's own (needs an "
-                        "'intervention' column)")
+                   help="HG-DAgger: sample the correction episodes at the frames a person drove, and count the loss "
+                        "only on the chunk steps a person drove (needs an 'intervention' column)")
+    p.add_argument("--corrections_share", type=float, default=None,
+                   help="The correction frames' share of each pass, in (0, 1); sets their weight (Sirius: 0.5 best)")
     p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
     p.add_argument("--actions", choices=ACTIONS, default="tcp_relative",
@@ -1106,6 +1149,10 @@ def parse_args():
         p.error("--decay_at needs --schedule wsd")
     if args.decay_at and args.ema_power is not None:
         p.error("--decay_at: the branches do not step the EMA")
+    if args.corrections_share is not None and not 0 < args.corrections_share < 1:
+        p.error("--corrections_share must be in (0, 1)")
+    if args.corrections_share is not None and not args.corrections_repo_id:
+        p.error("--corrections_share needs an extra dataset (--corrections_repo_id)")
     if args.corrections_interventions_only and not args.corrections_repo_id:
         p.error("--corrections_interventions_only needs an extra dataset (--corrections_repo_id)")
     if args.corrections_interventions_only and args.corrections_skip_before > 0:
