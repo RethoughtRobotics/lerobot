@@ -12,7 +12,9 @@ from train import (  # noqa: E402
     FullChunks,
     frames_before_interventions,
     intervention_mask,
+    MixedSampler,
     share_weight,
+    split_by_episode,
 )
 
 
@@ -65,3 +67,20 @@ def test_full_chunks_count_every_step():
 def test_share_weight_gives_the_share():
     w = share_weight(0.3, 131000, 11024)
     assert abs(w * 11024 / (131000 + w * 11024) - 0.3) < 1e-9
+
+
+def test_split_by_episode_keeps_order_and_covers_every_frame():
+    episode_of = [0, 0, 1, 1, 2, 2]
+    new, old = split_by_episode([0, 2, 3, 4, 5], episode_of, [1])
+    assert new == [2, 3] and old == [0, 4, 5]
+
+
+def test_replayed_corrections_are_sampled_once_and_new_ones_get_the_share():
+    """The round rule: demos and earlier corrections replayed once per pass, the new corrections `share` of it."""
+    demos, old, new = list(range(100)), list(range(100, 110)), list(range(110, 114))
+    base = demos + old
+    w = share_weight(0.2, len(base), len(new))
+    sampler = MixedSampler(base, new, w, seed=0)
+    drawn = list(sampler)
+    assert sorted(i for i in drawn if i < 110) == base  # every replayed frame exactly once
+    assert abs(sum(i >= 110 for i in drawn) / len(drawn) - 0.2) < 0.01

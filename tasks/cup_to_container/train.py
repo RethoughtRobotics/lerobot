@@ -252,6 +252,13 @@ class FullChunks(torch.utils.data.Dataset):
         return sample
 
 
+def split_by_episode(indices: list[int], episode_of, episodes) -> tuple[list[int], list[int]]:
+    """`indices` split into those in `episodes` (by `episode_of`, frame index to episode) and the rest, in order."""
+    chosen = set(int(e) for e in episodes)
+    picked = [i for i in indices if int(episode_of[i]) in chosen]
+    return picked, [i for i in indices if int(episode_of[i]) not in chosen]
+
+
 def share_weight(share: float, n_base: int, n_extra: int) -> float:
     """MixedSampler weight that makes the extra frames `share` of each pass: share = w e / (b + w e)."""
     return share * n_base / ((1 - share) * n_extra)
@@ -712,12 +719,21 @@ def train(args):
             logger.info(f"Correction frames sampled: {len(corr_indices)} of {len(corr_sampler.indices)}, leaving "
                         f"out the policy's {int(skip.sum())} frames in the {args.corrections_skip_before} s before "
                         f"each intervention ({int(np.asarray(columns['intervention']).sum())} intervention frames)")
+        base_indices = list(sampler.indices)
+        if args.corrections_share_episodes:
+            # A correction round: the earlier correction episodes are replayed as the demonstrations are (once per
+            # pass); only the new ones get the share.
+            episode_of = corr_base.hf_dataset.with_format("numpy")["episode_index"]
+            corr_indices, replayed = split_by_episode(corr_indices, episode_of, args.corrections_share_episodes)
+            base_indices += [len(train_dataset) + i for i in replayed]
+            logger.info(f"Correction episodes {args.corrections_share_episodes}: {len(corr_indices)} frames get the "
+                        f"share; the other episodes' {len(replayed)} frames are replayed once per pass")
         weight = args.corrections_weight
         if args.corrections_share is not None:
-            weight = share_weight(args.corrections_share, len(sampler.indices), len(corr_indices))
+            weight = share_weight(args.corrections_share, len(base_indices), len(corr_indices))
             logger.info(f"Correction share {args.corrections_share}: each correction frame sampled {weight:.2f}x "
-                        f"per pass ({len(corr_indices)} beside {len(sampler.indices)} training frames)")
-        sampler = MixedSampler(sampler.indices, [len(train_dataset) + i for i in corr_indices], weight, seed=args.seed)
+                        f"per pass ({len(corr_indices)} beside {len(base_indices)} replayed frames)")
+        sampler = MixedSampler(base_indices, [len(train_dataset) + i for i in corr_indices], weight, seed=args.seed)
     collate_fn = lerobot_collate_fn if train_dataset.meta.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         train_set,
@@ -1131,6 +1147,9 @@ def parse_args():
                         "only on the chunk steps a person drove (needs an 'intervention' column)")
     p.add_argument("--corrections_share", type=float, default=None,
                    help="The correction frames' share of each pass, in (0, 1); sets their weight (Sirius: 0.5 best)")
+    p.add_argument("--corrections_share_episodes", type=int, nargs="*", default=[],
+                   help="Correction episodes the share (or weight) applies to, the round's new ones; the others are "
+                        "replayed once per pass beside the dataset (default: all get it)")
     p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
     p.add_argument("--actions", choices=ACTIONS, default="tcp_relative",
@@ -1152,6 +1171,10 @@ def parse_args():
         p.error("--decay_at: the branches do not step the EMA")
     if args.corrections_share is not None and not 0 < args.corrections_share < 1:
         p.error("--corrections_share must be in (0, 1)")
+    if args.corrections_share_episodes and not args.corrections_repo_id:
+        p.error("--corrections_share_episodes needs an extra dataset (--corrections_repo_id)")
+    if args.corrections_share_episodes and args.pcgrad:
+        p.error("--corrections_share_episodes with --pcgrad: replayed corrections would be tagged as demonstrations")
     if args.corrections_share is not None and not args.corrections_repo_id:
         p.error("--corrections_share needs an extra dataset (--corrections_repo_id)")
     if args.corrections_interventions_only and not args.corrections_repo_id:
