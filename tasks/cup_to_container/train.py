@@ -273,6 +273,13 @@ def frames_before_interventions(intervention, episode, n_before: int) -> np.ndar
     return mask
 
 
+def intervention_mask(intervention) -> np.ndarray:
+    """Mask of the frames a person drove (intervention 1). A correction rollout is mostly the policy's own frames,
+    and imitating those teaches back the behaviour being corrected; training on the intervention frames alone is
+    HG-DAgger's aggregation rule (Kelly et al. 2019)."""
+    return np.asarray(intervention, dtype=float).reshape(-1) > 0.5
+
+
 def load_or_compute_stats(stats_path: Path, repo_id: str, dataset_dir: Path | None, video_backend: str,
                           chunk_size: int, action_start: int = 0, episodes=None,
                           actions: str = "tcp_relative") -> dict:
@@ -654,7 +661,12 @@ def train(args):
             absolute_to_relative_idx=corr_base.absolute_to_relative_idx,
         )
         corr_indices = list(corr_sampler.indices)
-        if args.corrections_skip_before > 0:
+        if args.corrections_interventions_only:
+            held = intervention_mask(corr_base.hf_dataset.with_format("numpy")["intervention"])
+            corr_indices = [i for i in corr_indices if held[i]]
+            logger.info(f"Correction frames sampled: the {len(corr_indices)} intervention frames of "
+                        f"{len(corr_sampler.indices)}")
+        elif args.corrections_skip_before > 0:
             columns = corr_base.hf_dataset.with_format("numpy")
             n_before = round(args.corrections_skip_before * corr_base.meta.fps)
             skip = frames_before_interventions(columns["intervention"], columns["episode_index"], n_before)
@@ -1072,6 +1084,9 @@ def parse_args():
     p.add_argument("--corrections_skip_before", type=float, default=0.0,
                    help="Seconds of the policy's own frames before each intervention left out of training (needs an "
                         "'intervention' column; 0: off)")
+    p.add_argument("--corrections_interventions_only", action="store_true",
+                   help="Train on the correction episodes' intervention frames only, not the policy's own (needs an "
+                        "'intervention' column)")
     p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
     p.add_argument("--actions", choices=ACTIONS, default="tcp_relative",
@@ -1091,6 +1106,10 @@ def parse_args():
         p.error("--decay_at needs --schedule wsd")
     if args.decay_at and args.ema_power is not None:
         p.error("--decay_at: the branches do not step the EMA")
+    if args.corrections_interventions_only and not args.corrections_repo_id:
+        p.error("--corrections_interventions_only needs an extra dataset (--corrections_repo_id)")
+    if args.corrections_interventions_only and args.corrections_skip_before > 0:
+        p.error("--corrections_interventions_only already leaves out every policy frame; drop --corrections_skip_before")
     if args.pcgrad and not args.corrections_repo_id:
         p.error("--pcgrad needs an extra dataset (--corrections_repo_id)")
     if args.pcgrad and (args.lora_rank or args.ema_power is not None or args.compile):
