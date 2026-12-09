@@ -46,6 +46,10 @@ class _Frames(torch.utils.data.Dataset):
 def test_correction_frames_mask_the_policy_steps_and_drop_the_intervention_column():
     sample = CorrectionFrames(_Frames(), {}, {"intervention"}, human_steps=True)[0]
     assert sample["action_is_pad"].tolist() == [False, False, True, True]
+    # the DataLoader stacks it with the demo frames' masks: it must stay a bool tensor
+    assert isinstance(sample["action_is_pad"], torch.Tensor) and sample["action_is_pad"].dtype == torch.bool
+    demo = FullChunks(_Frames())[0]["action_is_pad"]
+    torch.utils.data.default_collate([{"m": demo}, {"m": sample["action_is_pad"]}])
     assert "intervention" not in sample and "intervention_is_pad" not in sample
 
 

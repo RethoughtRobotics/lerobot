@@ -222,7 +222,8 @@ class CorrectionFrames(torch.utils.data.Dataset):
         raw = self.dataset[idx]
         sample = {k: v for k, v in raw.items() if k not in self.drop}
         if self.human_steps:
-            sample["action_is_pad"] = raw["action_is_pad"] | ~intervention_mask(raw["intervention"]).reshape(-1)
+            human = torch.as_tensor(intervention_mask(raw["intervention"]))
+            sample["action_is_pad"] = raw["action_is_pad"].bool() | ~human
         for k, (h, w) in self.image_shapes.items():
             x = sample[k]
             if tuple(x.shape[-2:]) == (h, w):
