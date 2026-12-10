@@ -52,6 +52,7 @@ from augment import ABCAugment
 from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
+from replay_sampler import ReplaySampler
 from warmstart import (
     SOURCE_KEY,
     DecayBranch,
@@ -205,8 +206,11 @@ class CorrectionFrames(torch.utils.data.Dataset):
     shape, and the features the training dataset lacks (and their padding flags) dropped, so the two
     can share a batch."""
 
-    def __init__(self, dataset, image_shapes: dict, extra: set):
-        self.dataset, self.image_shapes = dataset, image_shapes
+    def __init__(self, dataset, image_shapes: dict, extra: set, human_steps: bool = False):
+        """`human_steps`: the loss counts only on the chunk steps a person drove (`intervention` loaded at the
+        action offsets), through the padding mask, so a chunk that runs past the hand-back learns nothing from
+        the policy's own actions after it."""
+        self.dataset, self.image_shapes, self.human_steps = dataset, image_shapes, human_steps
         self.drop = set(extra) | {f"{k}_is_pad" for k in extra}
         self.meta = dataset.meta
 
@@ -216,7 +220,11 @@ class CorrectionFrames(torch.utils.data.Dataset):
     def __getitem__(self, idx: int) -> dict:
         from torch.nn import functional as F
 
-        sample = {k: v for k, v in self.dataset[idx].items() if k not in self.drop}
+        raw = self.dataset[idx]
+        sample = {k: v for k, v in raw.items() if k not in self.drop}
+        if self.human_steps:
+            human = torch.as_tensor(intervention_mask(raw["intervention"]))
+            sample["action_is_pad"] = raw["action_is_pad"].bool() | ~human
         for k, (h, w) in self.image_shapes.items():
             x = sample[k]
             if tuple(x.shape[-2:]) == (h, w):
@@ -227,6 +235,34 @@ class CorrectionFrames(torch.utils.data.Dataset):
                 flat = flat.round().clamp(0, 255).to(torch.uint8)
             sample[k] = flat.reshape(*x.shape[:-2], h, w)
         return sample
+
+
+class FullChunks(torch.utils.data.Dataset):
+    """The dataset with every chunk step in the loss (action_is_pad all False), as training without the padding
+    mask treats it; used beside CorrectionFrames(human_steps=True), which turns the mask on for the batch."""
+
+    def __init__(self, dataset):
+        self.dataset, self.meta = dataset, dataset.meta
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, idx: int) -> dict:
+        sample = self.dataset[idx]
+        sample["action_is_pad"] = torch.zeros_like(sample["action_is_pad"])
+        return sample
+
+
+def split_by_episode(indices: list[int], episode_of, episodes) -> tuple[list[int], list[int]]:
+    """`indices` split into those in `episodes` (by `episode_of`, frame index to episode) and the rest, in order."""
+    chosen = set(int(e) for e in episodes)
+    picked = [i for i in indices if int(episode_of[i]) in chosen]
+    return picked, [i for i in indices if int(episode_of[i]) not in chosen]
+
+
+def share_weight(share: float, n_base: int, n_extra: int) -> float:
+    """MixedSampler weight that makes the extra frames `share` of each pass: share = w e / (b + w e)."""
+    return share * n_base / ((1 - share) * n_extra)
 
 
 class MixedSampler(torch.utils.data.Sampler):
@@ -271,6 +307,13 @@ def frames_before_interventions(intervention, episode, n_before: int) -> np.ndar
             mask[j] = True
             j -= 1
     return mask
+
+
+def intervention_mask(intervention) -> np.ndarray:
+    """Mask of the frames a person drove (intervention 1). A correction rollout is mostly the policy's own frames,
+    and imitating those teaches back the behaviour being corrected; training on the intervention frames alone is
+    HG-DAgger's aggregation rule (Kelly et al. 2019)."""
+    return np.asarray(intervention, dtype=float).reshape(-1) > 0.5
 
 
 def load_or_compute_stats(stats_path: Path, repo_id: str, dataset_dir: Path | None, video_backend: str,
@@ -544,22 +587,28 @@ def train(args):
         # forked DataLoader workers inherit and corrupt each other through.
         extra = set(corr_meta.features) - set(base_train.meta.features)
 
+        corr_timestamps = delta_timestamps
+        if args.corrections_interventions_only:  # who drove each chunk step, for the loss mask
+            corr_timestamps = {**delta_timestamps, "intervention": delta_timestamps["action"]}
+
         def correction_set(episodes):
             base = LeRobotDataset(repo_id=args.corrections_repo_id, root=args.corrections_dir,
-                                  delta_timestamps=delta_timestamps, episodes=episodes,
+                                  delta_timestamps=corr_timestamps, episodes=episodes,
                                   video_backend=args.video_backend, return_uint8=True)
             frames = CorrectionFrames(CupToContainerDataset(base, stats_json, cameras=args.cameras, state_dims=state_dims,
-                                                            actions=args.actions), image_shapes, extra)
+                                                            actions=args.actions), image_shapes, extra,
+                                      human_steps=args.corrections_interventions_only)
             return base, frames
 
         corr_base, corr_frames = correction_set(corr_train_episodes)
         corrections = (corr_base, corr_train_episodes)
         logger.info(f"Correction frames: {len(corr_frames)} (episodes {corr_train_episodes}, "
                     f"sampled {args.corrections_weight}x), validation episodes {corr_val_episodes}")
+        demo_frames = FullChunks(train_dataset) if args.corrections_interventions_only else train_dataset
         if args.pcgrad:
-            train_set = torch.utils.data.ConcatDataset([Tagged(train_dataset, 0), Tagged(corr_frames, 1)])
+            train_set = torch.utils.data.ConcatDataset([Tagged(demo_frames, 0), Tagged(corr_frames, 1)])
         else:
-            train_set = torch.utils.data.ConcatDataset([train_dataset, corr_frames])
+            train_set = torch.utils.data.ConcatDataset([demo_frames, corr_frames])
     else:
         train_set = train_dataset
     augment = None
@@ -570,6 +619,10 @@ def train(args):
 
     # ── policy ────────────────────────────────────────────────────────────────
     logger.info(f"Creating {args.policy_type} policy")
+    if args.corrections_interventions_only:
+        if not hasattr(policy_cfg, "do_mask_loss_for_padding"):
+            raise SystemExit(f"--corrections_interventions_only: {args.policy_type} has no loss mask")
+        policy_cfg.do_mask_loss_for_padding = True  # the human chunk steps (CorrectionFrames, FullChunks)
     policy = make_policy(cfg=policy_cfg, ds_meta=train_dataset.meta)
     policy = policy.to(device)
     plain = None
@@ -593,6 +646,66 @@ def train(args):
         dataset_stats=tensor_stats,
     )
 
+    # ── sampler & dataloader ──────────────────────────────────────────────────
+    ep_meta = base_train.meta.episodes
+    sampler = EpisodeAwareSampler(
+        ep_meta["dataset_from_index"],
+        ep_meta["dataset_to_index"],
+        episode_indices_to_use=train_episodes,
+        drop_n_last_frames=getattr(policy_cfg, "drop_n_last_frames", 0),
+        shuffle=True,
+        seed=args.seed,
+        # Episode-filtered datasets are indexed relatively (0..len-1), not by absolute frame index.
+        absolute_to_relative_idx=base_train.absolute_to_relative_idx,
+    )
+    if corrections is not None:
+        corr_base, corr_train_episodes = corrections
+        corr_sampler = EpisodeAwareSampler(
+            corr_base.meta.episodes["dataset_from_index"],
+            corr_base.meta.episodes["dataset_to_index"],
+            episode_indices_to_use=corr_train_episodes,
+            drop_n_last_frames=getattr(policy_cfg, "drop_n_last_frames", 0),
+            absolute_to_relative_idx=corr_base.absolute_to_relative_idx,
+        )
+        corr_indices = list(corr_sampler.indices)
+        if args.corrections_interventions_only:
+            held = intervention_mask(corr_base.hf_dataset.with_format("numpy")["intervention"])
+            corr_indices = [i for i in corr_indices if held[i]]
+            logger.info(f"Correction frames sampled: the {len(corr_indices)} intervention frames of "
+                        f"{len(corr_sampler.indices)}, the loss on the chunk steps a person drove")
+        elif args.corrections_skip_before > 0:
+            columns = corr_base.hf_dataset.with_format("numpy")
+            n_before = round(args.corrections_skip_before * corr_base.meta.fps)
+            skip = frames_before_interventions(columns["intervention"], columns["episode_index"], n_before)
+            corr_indices = [i for i in corr_indices if not skip[i]]
+            logger.info(f"Correction frames sampled: {len(corr_indices)} of {len(corr_sampler.indices)}, leaving "
+                        f"out the policy's {int(skip.sum())} frames in the {args.corrections_skip_before} s before "
+                        f"each intervention ({int(np.asarray(columns['intervention']).sum())} intervention frames)")
+        base_indices = list(sampler.indices)
+        if args.corrections_share_episodes:
+            # A correction round: the earlier correction episodes are replayed as the demonstrations are (once per
+            # pass); only the new ones get the share.
+            episode_of = corr_base.hf_dataset.with_format("numpy")["episode_index"]
+            corr_indices, replayed = split_by_episode(corr_indices, episode_of, args.corrections_share_episodes)
+            base_indices += [len(train_dataset) + i for i in replayed]
+            logger.info(f"Correction episodes {args.corrections_share_episodes}: {len(corr_indices)} frames get the "
+                        f"share; the other episodes' {len(replayed)} frames are replayed once per pass")
+        weight = args.corrections_weight
+        if args.corrections_share is not None:
+            weight = share_weight(args.corrections_share, len(base_indices), len(corr_indices))
+            logger.info(f"Correction share {args.corrections_share}: each correction frame sampled {weight:.2f}x "
+                        f"per pass ({len(corr_indices)} beside {len(base_indices)} replayed frames)")
+        new = [len(train_dataset) + i for i in corr_indices]
+        if args.passes is not None:
+            g = torch.Generator().manual_seed(args.seed)
+            sampler = ReplaySampler(new, base_indices, args.replay, args.passes, args.batch_size, generator=g)
+            args.steps = sampler.steps
+            args.decay_at = args.decay_at or ([args.steps] if args.schedule == "wsd" else [])
+            logger.info(f"Replay {args.replay:.0%}: {sampler.per_batch} of each {args.batch_size} frames new, "
+                        f"{sampler.passes:.1f} passes over {len(new)} new frames, {args.steps} steps "
+                        f"({len(base_indices)} replayed frames)")
+        else:
+            sampler = MixedSampler(base_indices, new, weight, seed=args.seed)
     # ── optimizer ─────────────────────────────────────────────────────────────
     if args.lora_rank:
         from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -632,38 +745,6 @@ def train(args):
             branch += f", {args.decay_shape}"
             logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {branch} at {args.decay_at}")
 
-    # ── sampler & dataloader ──────────────────────────────────────────────────
-    ep_meta = base_train.meta.episodes
-    sampler = EpisodeAwareSampler(
-        ep_meta["dataset_from_index"],
-        ep_meta["dataset_to_index"],
-        episode_indices_to_use=train_episodes,
-        drop_n_last_frames=getattr(policy_cfg, "drop_n_last_frames", 0),
-        shuffle=True,
-        seed=args.seed,
-        # Episode-filtered datasets are indexed relatively (0..len-1), not by absolute frame index.
-        absolute_to_relative_idx=base_train.absolute_to_relative_idx,
-    )
-    if corrections is not None:
-        corr_base, corr_train_episodes = corrections
-        corr_sampler = EpisodeAwareSampler(
-            corr_base.meta.episodes["dataset_from_index"],
-            corr_base.meta.episodes["dataset_to_index"],
-            episode_indices_to_use=corr_train_episodes,
-            drop_n_last_frames=getattr(policy_cfg, "drop_n_last_frames", 0),
-            absolute_to_relative_idx=corr_base.absolute_to_relative_idx,
-        )
-        corr_indices = list(corr_sampler.indices)
-        if args.corrections_skip_before > 0:
-            columns = corr_base.hf_dataset.with_format("numpy")
-            n_before = round(args.corrections_skip_before * corr_base.meta.fps)
-            skip = frames_before_interventions(columns["intervention"], columns["episode_index"], n_before)
-            corr_indices = [i for i in corr_indices if not skip[i]]
-            logger.info(f"Correction frames sampled: {len(corr_indices)} of {len(corr_sampler.indices)}, leaving "
-                        f"out the policy's {int(skip.sum())} frames in the {args.corrections_skip_before} s before "
-                        f"each intervention ({int(np.asarray(columns['intervention']).sum())} intervention frames)")
-        sampler = MixedSampler(sampler.indices, [len(train_dataset) + i for i in corr_indices],
-                               args.corrections_weight, seed=args.seed)
     collate_fn = lerobot_collate_fn if train_dataset.meta.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         train_set,
@@ -1072,6 +1153,19 @@ def parse_args():
     p.add_argument("--corrections_skip_before", type=float, default=0.0,
                    help="Seconds of the policy's own frames before each intervention left out of training (needs an "
                         "'intervention' column; 0: off)")
+    p.add_argument("--corrections_interventions_only", action="store_true",
+                   help="HG-DAgger: sample the correction episodes at the frames a person drove, and count the loss "
+                        "only on the chunk steps a person drove (needs an 'intervention' column)")
+    p.add_argument("--corrections_share", type=float, default=None,
+                   help="The correction frames' share of each pass, in (0, 1); sets their weight (Sirius: 0.5 best)")
+    p.add_argument("--replay", type=float, default=None,
+                   help="Update rounds: the share of each batch replaying the training set and the earlier correction "
+                        "episodes; the rest is the new corrections (with --passes)")
+    p.add_argument("--passes", type=float, default=None,
+                   help="With --replay: passes over the new corrections; sets --steps (and --decay_at, if not given)")
+    p.add_argument("--corrections_share_episodes", type=int, nargs="*", default=[],
+                   help="Correction episodes the share (or weight) applies to, the round's new ones; the others are "
+                        "replayed once per pass beside the dataset (default: all get it)")
     p.add_argument("--corrections_weight", type=float, default=1,
                    help="How many times each correction frame is sampled per pass over the demonstrations")
     p.add_argument("--actions", choices=ACTIONS, default="tcp_relative",
@@ -1091,6 +1185,22 @@ def parse_args():
         p.error("--decay_at needs --schedule wsd")
     if args.decay_at and args.ema_power is not None:
         p.error("--decay_at: the branches do not step the EMA")
+    if args.corrections_share is not None and not 0 < args.corrections_share < 1:
+        p.error("--corrections_share must be in (0, 1)")
+    if (args.replay is None) != (args.passes is None):
+        p.error("--replay and --passes go together")
+    if args.passes is not None and (args.corrections_share is not None or not args.corrections_repo_id):
+        p.error("--replay/--passes: the new data is --corrections_repo_id, and they replace --corrections_share")
+    if args.corrections_share_episodes and not args.corrections_repo_id:
+        p.error("--corrections_share_episodes needs an extra dataset (--corrections_repo_id)")
+    if args.corrections_share_episodes and args.pcgrad:
+        p.error("--corrections_share_episodes with --pcgrad: replayed corrections would be tagged as demonstrations")
+    if args.corrections_share is not None and not args.corrections_repo_id:
+        p.error("--corrections_share needs an extra dataset (--corrections_repo_id)")
+    if args.corrections_interventions_only and not args.corrections_repo_id:
+        p.error("--corrections_interventions_only needs an extra dataset (--corrections_repo_id)")
+    if args.corrections_interventions_only and args.corrections_skip_before > 0:
+        p.error("--corrections_interventions_only already leaves out every policy frame; drop --corrections_skip_before")
     if args.pcgrad and not args.corrections_repo_id:
         p.error("--pcgrad needs an extra dataset (--corrections_repo_id)")
     if args.pcgrad and (args.lora_rank or args.ema_power is not None or args.compile):
