@@ -52,6 +52,7 @@ from augment import ABCAugment
 from ckpt_sync import CheckpointSync
 from compute_stats import compute_stats
 from plan_metrics import plan_stats, sample_plans
+from replay_sampler import ReplaySampler
 from warmstart import (
     SOURCE_KEY,
     DecayBranch,
@@ -645,45 +646,6 @@ def train(args):
         dataset_stats=tensor_stats,
     )
 
-    # ── optimizer ─────────────────────────────────────────────────────────────
-    if args.lora_rank:
-        from torch.optim.lr_scheduler import CosineAnnealingLR
-
-        lr = args.lr or 1e-4
-        optimizer = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=lr, weight_decay=0.0)
-        scheduler = CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=lr * 0.1)
-    else:
-        if args.warmup_steps is not None:
-            # Warm starts: the checkpoint's schedule ended near zero, so ramp back up instead of jumping.
-            if not hasattr(policy.config, "scheduler_warmup_steps"):
-                raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
-            policy.config.scheduler_warmup_steps = args.warmup_steps
-            logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
-        for flag, field, value in (("--vision_lr_multiplier", "vision_encoder_lr_multiplier", args.vision_lr_multiplier),
-                                   ("--weight_decay", "optimizer_weight_decay", args.weight_decay),
-                                   ("--adam_betas", "optimizer_betas", tuple(args.adam_betas) if args.adam_betas else None)):
-            if value is None:
-                continue
-            if not hasattr(policy.config, field):
-                raise SystemExit(f"{flag}: {args.policy_type} has no {field}")
-            setattr(policy.config, field, value)
-            logger.info(f"{field}: {value}")
-        if args.lr is not None:
-            if not hasattr(policy.config, "optimizer_lr"):
-                raise SystemExit(f"--lr: {args.policy_type} has no optimizer_lr")
-            policy.config.optimizer_lr = args.lr
-            logger.info(f"Peak learning rate: {args.lr}")
-        optimizer, scheduler = build_optimizer(args.policy_type, policy, args.steps)
-        if continue_from is not None:
-            continue_optimizer(optimizer, continue_from, device)
-        if args.schedule == "wsd":
-            # The preset's param groups and their lr ratios are kept; only the schedule changes.
-            warmup = args.warmup_steps if args.warmup_steps is not None else 0
-            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(warmup))
-            branch = f"{args.decay_frac:.0%} of their step" if args.decay_frac else f"{args.decay_steps} steps"
-            branch += f", {args.decay_shape}"
-            logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {branch} at {args.decay_at}")
-
     # ── sampler & dataloader ──────────────────────────────────────────────────
     ep_meta = base_train.meta.episodes
     sampler = EpisodeAwareSampler(
@@ -733,7 +695,56 @@ def train(args):
             weight = share_weight(args.corrections_share, len(base_indices), len(corr_indices))
             logger.info(f"Correction share {args.corrections_share}: each correction frame sampled {weight:.2f}x "
                         f"per pass ({len(corr_indices)} beside {len(base_indices)} replayed frames)")
-        sampler = MixedSampler(base_indices, [len(train_dataset) + i for i in corr_indices], weight, seed=args.seed)
+        new = [len(train_dataset) + i for i in corr_indices]
+        if args.passes is not None:
+            g = torch.Generator().manual_seed(args.seed)
+            sampler = ReplaySampler(new, base_indices, args.replay, args.passes, args.batch_size, generator=g)
+            args.steps = sampler.steps
+            args.decay_at = args.decay_at or ([args.steps] if args.schedule == "wsd" else [])
+            logger.info(f"Replay {args.replay:.0%}: {sampler.per_batch} of each {args.batch_size} frames new, "
+                        f"{sampler.passes:.1f} passes over {len(new)} new frames, {args.steps} steps "
+                        f"({len(base_indices)} replayed frames)")
+        else:
+            sampler = MixedSampler(base_indices, new, weight, seed=args.seed)
+    # ── optimizer ─────────────────────────────────────────────────────────────
+    if args.lora_rank:
+        from torch.optim.lr_scheduler import CosineAnnealingLR
+
+        lr = args.lr or 1e-4
+        optimizer = torch.optim.AdamW([p for p in policy.parameters() if p.requires_grad], lr=lr, weight_decay=0.0)
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=lr * 0.1)
+    else:
+        if args.warmup_steps is not None:
+            # Warm starts: the checkpoint's schedule ended near zero, so ramp back up instead of jumping.
+            if not hasattr(policy.config, "scheduler_warmup_steps"):
+                raise SystemExit(f"--warmup_steps: {args.policy_type} has no scheduler_warmup_steps")
+            policy.config.scheduler_warmup_steps = args.warmup_steps
+            logger.info(f"Learning-rate warmup: {args.warmup_steps} steps")
+        for flag, field, value in (("--vision_lr_multiplier", "vision_encoder_lr_multiplier", args.vision_lr_multiplier),
+                                   ("--weight_decay", "optimizer_weight_decay", args.weight_decay),
+                                   ("--adam_betas", "optimizer_betas", tuple(args.adam_betas) if args.adam_betas else None)):
+            if value is None:
+                continue
+            if not hasattr(policy.config, field):
+                raise SystemExit(f"{flag}: {args.policy_type} has no {field}")
+            setattr(policy.config, field, value)
+            logger.info(f"{field}: {value}")
+        if args.lr is not None:
+            if not hasattr(policy.config, "optimizer_lr"):
+                raise SystemExit(f"--lr: {args.policy_type} has no optimizer_lr")
+            policy.config.optimizer_lr = args.lr
+            logger.info(f"Peak learning rate: {args.lr}")
+        optimizer, scheduler = build_optimizer(args.policy_type, policy, args.steps)
+        if continue_from is not None:
+            continue_optimizer(optimizer, continue_from, device)
+        if args.schedule == "wsd":
+            # The preset's param groups and their lr ratios are kept; only the schedule changes.
+            warmup = args.warmup_steps if args.warmup_steps is not None else 0
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, wsd_lambda(warmup))
+            branch = f"{args.decay_frac:.0%} of their step" if args.decay_frac else f"{args.decay_steps} steps"
+            branch += f", {args.decay_shape}"
+            logger.info(f"Schedule: warmup {warmup} steps, then constant; decay branches of {branch} at {args.decay_at}")
+
     collate_fn = lerobot_collate_fn if train_dataset.meta.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         train_set,
@@ -1147,6 +1158,11 @@ def parse_args():
                         "only on the chunk steps a person drove (needs an 'intervention' column)")
     p.add_argument("--corrections_share", type=float, default=None,
                    help="The correction frames' share of each pass, in (0, 1); sets their weight (Sirius: 0.5 best)")
+    p.add_argument("--replay", type=float, default=None,
+                   help="Update rounds: the share of each batch replaying the training set and the earlier correction "
+                        "episodes; the rest is the new corrections (with --passes)")
+    p.add_argument("--passes", type=float, default=None,
+                   help="With --replay: passes over the new corrections; sets --steps (and --decay_at, if not given)")
     p.add_argument("--corrections_share_episodes", type=int, nargs="*", default=[],
                    help="Correction episodes the share (or weight) applies to, the round's new ones; the others are "
                         "replayed once per pass beside the dataset (default: all get it)")
@@ -1171,6 +1187,10 @@ def parse_args():
         p.error("--decay_at: the branches do not step the EMA")
     if args.corrections_share is not None and not 0 < args.corrections_share < 1:
         p.error("--corrections_share must be in (0, 1)")
+    if (args.replay is None) != (args.passes is None):
+        p.error("--replay and --passes go together")
+    if args.passes is not None and (args.corrections_share is not None or not args.corrections_repo_id):
+        p.error("--replay/--passes: the new data is --corrections_repo_id, and they replace --corrections_share")
     if args.corrections_share_episodes and not args.corrections_repo_id:
         p.error("--corrections_share_episodes needs an extra dataset (--corrections_repo_id)")
     if args.corrections_share_episodes and args.pcgrad:
