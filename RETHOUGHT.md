@@ -39,8 +39,8 @@ anything not in the lockfile.
    ```
    `tools/tmux_train.sh <session> <gpu> <log> -- <cmd>` pins the run to a GPU and tees its output
    to a log. It never replaces an existing session.
-4. **Custom task logic** goes in `tasks/<task>/`, as in `tasks/cup_to_container/`. Use that
-   pattern: a dataset wrapper plus a small training loop.
+4. **The RethoughtAI trainer** (ACT, SmolVLA, Multi-Task DiT, VITA on our datasets, correction rounds) lives in
+   rethought_ai `src/training` (the `train` command); this fork carries the policies it trains.
 
 ### Choosing an image size
 
@@ -80,7 +80,6 @@ Example: `/data/users/kmy2091/rethought-lerobot-outputs/pipeline_2026-10-11/pipe
 
 | Folder | What it is |
 |---|---|
-| `tasks/cup_to_container/` | ACT and SmolVLA with TCP-relative actions and a 17-D state. Custom `train.py`, transforms, and stats computed from parquet only (~45 s). Launchers default ACT to `BlueCupToContainer` (224) and SmolVLA to `CupToContainer` (native) |
 | `tasks/rethoughtai/` | `lerobot-train` launchers for `andnetdeboer/rethoughtai` |
 | `tasks/testtube_molmoact2/` | MolmoAct2 fine-tune on `CaptainRapid/TestTubeInsertion` |
 
