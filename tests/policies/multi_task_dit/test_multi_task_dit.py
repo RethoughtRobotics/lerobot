@@ -774,3 +774,46 @@ def test_cross_attention_sample_and_train_through_the_policy():
     observation = preprocessor(create_observation_batch())
     with torch.no_grad():
         assert policy.select_action(observation).shape == (2, 10)
+
+
+@pytest.mark.parametrize("n_queries", [1, 12])
+def test_query_tokens_summarize_each_camera(n_queries: int):
+    """vision_query_tokens N: N tokens per camera and observation step reach the denoiser, not all 197."""
+    config = create_config(vision_cross_attention=True, vision_query_tokens=n_queries)
+    config.input_features[f"{OBS_IMAGES}.wrist"] = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 224, 224))
+    policy = MultiTaskDiTPolicy(config=config).eval()
+    batch = {OBS_STATE: torch.rand(3, 2, 10), OBS_IMAGES: torch.rand(3, 2, 2, 3, 224, 224)}
+    with torch.no_grad():
+        conditioning = policy.observation_encoder.encode(batch)
+
+    vector_dim = (10 + 2 * 768) * 2
+    assert conditioning.shape == (3, vector_dim + 2 * 2 * n_queries * config.hidden_dim)
+
+
+def test_query_tokens_need_cross_attention():
+    with pytest.raises(ValueError, match="vision_query_tokens"):
+        MultiTaskDiTConfig(vision_query_tokens=12)
+    with pytest.raises(ValueError, match="vision_query_tokens"):
+        MultiTaskDiTConfig(vision_cross_attention=True, vision_query_tokens=-1)
+
+
+def test_query_pool_depends_on_every_token():
+    """Each summary token attends to the whole image: changing any one input token changes the output."""
+    from lerobot.policies.multi_task_dit.modeling_multi_task_dit import VisionQueryPool
+
+    torch.manual_seed(0)
+    pool = VisionQueryPool(n_queries=4, dim=32, num_heads=4).eval()
+    tokens = torch.randn(2, 3, 50, 32)
+    with torch.no_grad():
+        base = pool(tokens)
+        for i in (0, 25, 49):
+            changed = tokens.clone()
+            changed[:, :, i] += 1.0
+            assert not torch.allclose(pool(changed), base)
+    assert base.shape == (2, 3, 4, 32)
+
+
+def test_query_pool_trains_at_the_policy_rate():
+    policy = MultiTaskDiTPolicy(config=create_config(vision_cross_attention=True, vision_query_tokens=12))
+    vision_group = {id(p) for p in policy.get_optim_params()[1]["params"]}
+    assert not any(id(p) in vision_group for p in policy.observation_encoder.vision_query_pool.parameters())

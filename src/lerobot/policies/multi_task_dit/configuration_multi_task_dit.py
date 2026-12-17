@@ -87,6 +87,11 @@ class MultiTaskDiTConfig(PreTrainedConfig):
     # CLIP hidden layer the tokens come from: -1 last, -2 penultimate. CLIP's training loss acts only on
     # the final CLS output, so LLaVA reads its patch features from -2 (Liu et al., 2023).
     vision_token_layer: int = -1
+    # With vision_cross_attention: 0 passes every token of every camera to the denoiser; N > 0 first summarizes
+    # each camera's tokens into N learned query tokens (one attention-pooling block, VisionQueryPool), as ABC-DiT
+    # does with 12 (Allshire et al. 2026, Sec. 3.1). Fewer, learned tokens beat all patches in "Compact Robot
+    # Policies Need Fine-Grained Visual Representations" (48 per view: 97.0% against 83.2%).
+    vision_query_tokens: int = 0
 
     # Text Encoder (CLIP)
     text_encoder_name: str = "openai/clip-vit-base-patch16"  # HuggingFace CLIP model
@@ -141,6 +146,10 @@ class MultiTaskDiTConfig(PreTrainedConfig):
             raise ValueError("hidden_dim must be divisible by num_heads")
         if self.vision_token_layer >= 0:
             raise ValueError("vision_token_layer counts from the last layer, so it must be negative")
+        if self.vision_query_tokens < 0:
+            raise ValueError("vision_query_tokens must be 0 (every token) or positive")
+        if self.vision_query_tokens and not self.vision_cross_attention:
+            raise ValueError("vision_query_tokens summarizes the tokens of vision_cross_attention: enable it")
         if not (0.0 <= self.dropout <= 1.0):
             raise ValueError("dropout must be between 0.0 and 1.0")
 

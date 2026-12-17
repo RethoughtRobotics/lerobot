@@ -268,6 +268,30 @@ class CLIPTextEncoder(nn.Module):
         return self.projection(clip_features)
 
 
+class VisionQueryPool(nn.Module):
+    """Each image's tokens (..., t, d) summarized into `n_queries` learned tokens (..., n_queries, d).
+
+    One pre-norm block: the queries cross-attend to the tokens, then pass an MLP, each with a residual, as the
+    Perceiver resampler (Alayrac et al. 2022, Flamingo) and ABC-DiT's 12 query tokens per image. The queries are
+    shared by every camera; the camera embedding added after this tells their summaries apart.
+    """
+
+    def __init__(self, n_queries: int, dim: int, num_heads: int):
+        super().__init__()
+        self.queries = nn.Parameter(torch.empty(n_queries, dim).normal_(std=0.02))
+        self.norm_q, self.norm_kv, self.norm_mlp = nn.LayerNorm(dim), nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def forward(self, tokens: Tensor) -> Tensor:
+        lead, (t, d) = tokens.shape[:-2], tokens.shape[-2:]
+        kv = self.norm_kv(tokens.reshape(-1, t, d))
+        q = self.queries.expand(len(kv), -1, -1)
+        q = q + self.attn(self.norm_q(q), kv, kv, need_weights=False)[0]
+        q = q + self.mlp(self.norm_mlp(q))
+        return q.reshape(*lead, *q.shape[-2:])
+
+
 class ObservationEncoder(nn.Module):
     """Handles all observation processing for the conditioning vector."""
 
@@ -313,6 +337,11 @@ class ObservationEncoder(nn.Module):
             encoder = self.vision_encoder or next(iter(self.vision_encoders))
             hidden = config.hidden_dim
             self.vision_token_proj = nn.Linear(encoder.embed_dim, hidden)
+            self.vision_query_pool = (
+                VisionQueryPool(config.vision_query_tokens, hidden, config.num_heads)
+                if config.vision_query_tokens
+                else None
+            )
             # The encoder's own position encoding tells patches within an image apart. These tell apart what
             # flattening would otherwise mix: which camera, and which observation step.
             self.vision_step_embedding = nn.Parameter(
@@ -385,7 +414,10 @@ class ObservationEncoder(nn.Module):
 
     def _vision_token_sequence(self, tokens: Tensor) -> Tensor:
         """Project vision tokens (b, s, n, t, d) into one sequence (b, s*n*t, hidden_dim)."""
-        tokens = self.vision_token_proj(tokens) + self.vision_step_embedding + self.vision_camera_embedding
+        tokens = self.vision_token_proj(tokens)
+        if self.vision_query_pool is not None:
+            tokens = self.vision_query_pool(tokens)
+        tokens = tokens + self.vision_step_embedding + self.vision_camera_embedding
         return tokens.flatten(start_dim=1, end_dim=3)
 
     def encode(self, batch: dict) -> Tensor:
