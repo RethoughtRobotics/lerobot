@@ -1,19 +1,4 @@
-"""Vision encoders for Multi-Task DiT, chosen by `config.vision_encoder_type`.
-
-Each encoder maps a batch of RGB images (B, 3, H, W) to one global feature (B, D, 1, 1) and reports that shape
-through `get_output_shape`; the observation encoder concatenates these per camera. A new backbone is a class
-with that interface added to VISION_ENCODERS, selected by its key, so checkpoints of the existing types keep
-loading unchanged.
-
-- "clip": CLIP's vision tower (CLIPVisionModel), its CLS token. The original encoder.
-- "hf_vit": any Hugging Face ViT that AutoModel loads and whose `last_hidden_state[:, 0]` is the CLS token
-  after the final norm: DINOv2 and DINOv3 (whose register tokens follow the CLS token), SigLIP excluded (it
-  has no CLS token). DINOv3 ViT-B/16 is the vision backbone of ABC-DiT (Amazon FAR, "Scalable Behavior
-  Cloning with Open Data, Training, and Evaluation", 2026), which trains it at the policy's learning rate.
-
-A training run picks a whole recipe by name from VISION_RECIPES (backbone, model, learning rate, image
-geometry, image normalization), so the settings that belong together cannot be mixed.
-"""
+"""Vision encoders and presets for Multi-Task DiT."""
 
 from __future__ import annotations
 
@@ -31,17 +16,15 @@ else:
     AutoModel = None
     CLIPVisionModel = None
 
-
-# Per-channel RGB mean and std each backbone was pretrained with, for image_stats "encoder"
-# (ABC-DiT normalizes this way, abc_minimal/preprocess.py NORM_PRESETS).
 CLIP_STATS = ((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711))
 IMAGENET_STATS = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 
 class CLSVisionEncoder(nn.Module):
-    """A pretrained vision transformer reduced to its CLS token, as (B, D, 1, 1)."""
+    """Pretrained vision transformer returning a (B, D, 1, 1) CLS feature and optional spatial tokens."""
 
     num_non_spatial_tokens = 1
+    num_register_tokens = 0
     pixel_stats: tuple[tuple[float, ...], tuple[float, ...]] = IMAGENET_STATS
 
     def __init__(self, model_name: str):
@@ -54,12 +37,7 @@ class CLSVisionEncoder(nn.Module):
     def load(model_name: str) -> nn.Module:
         raise NotImplementedError
 
-    # Tokens between the CLS token and the patches that carry no image location (DINOv3's registers).
-    num_register_tokens = 0
-
     def forward(self, x: Tensor, token_layer: int | None = None) -> tuple[Tensor, Tensor | None]:
-        """The CLS feature (b, d, 1, 1) and, with `token_layer`, that hidden layer's CLS and patch tokens
-        (b, t, d), for vision_cross_attention."""
         outputs = self.model(pixel_values=x, output_hidden_states=token_layer is not None)
         cls_token = outputs.last_hidden_state[:, 0]
         tokens = None
@@ -73,8 +51,6 @@ class CLSVisionEncoder(nn.Module):
 
 
 class CLIPVisionEncoder(CLSVisionEncoder):
-    """CLIP's vision tower."""
-
     pixel_stats = CLIP_STATS
 
     @staticmethod
@@ -83,7 +59,7 @@ class CLIPVisionEncoder(CLSVisionEncoder):
 
 
 class HFViTEncoder(CLSVisionEncoder):
-    """Any Hugging Face ViT with a leading CLS token (DINOv2, DINOv3: both pretrained on ImageNet statistics)."""
+    """Hugging Face ViT with a leading CLS token (DINOv2, DINOv3)."""
 
     def __init__(self, model_name: str):
         super().__init__(model_name)
@@ -107,7 +83,6 @@ def make_vision_encoder(encoder_type: str, model_name: str) -> CLSVisionEncoder:
 
 
 def pixel_stats(encoder_type: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """(mean, std) per RGB channel that `encoder_type`'s backbone was pretrained with."""
     if encoder_type not in VISION_ENCODERS:
         raise ValueError(f"vision_encoder_type {encoder_type!r}: one of {sorted(VISION_ENCODERS)}")
     return VISION_ENCODERS[encoder_type].pixel_stats
@@ -115,17 +90,13 @@ def pixel_stats(encoder_type: str) -> tuple[tuple[float, ...], tuple[float, ...]
 
 @dataclass(frozen=True)
 class VisionRecipe:
-    """A backbone and how a fresh Multi-Task DiT trains it. The config keeps the individual fields, so a
-    checkpoint records what was applied."""
-
-    encoder_type: str  # a VISION_ENCODERS key
-    model_name: str  # its Hugging Face model
-    lr_multiplier: float  # its learning rate as a fraction of the policy's
-    resize_pad: bool  # resize each camera to 224 keeping its aspect ratio and pad, not stretch and crop
-    pretraining_stats: bool  # normalize images by the backbone's pretraining stats, not the dataset's colours
+    encoder_type: str
+    model_name: str
+    lr_multiplier: float
+    resize_pad: bool
+    pretraining_stats: bool
 
     def apply(self, config) -> None:
-        """Set this recipe's fields on a MultiTaskDiTConfig."""
         config.vision_encoder_type = self.encoder_type
         config.vision_encoder_name = self.model_name
         config.vision_encoder_lr_multiplier = self.lr_multiplier
@@ -136,9 +107,12 @@ class VisionRecipe:
 
 
 VISION_RECIPES: dict[str, VisionRecipe] = {
-    # The config's defaults: CLIP at 0.1x the policy's rate, stretch and crop, dataset colour stats.
     "clip": VisionRecipe("clip", "openai/clip-vit-base-patch16", 0.1, resize_pad=False, pretraining_stats=False),
-    # ABC-DiT's vision setup: DINOv3 ViT-B/16 at the policy's rate, aspect-preserving pad, ImageNet stats.
-    "dinov3": VisionRecipe("hf_vit", "facebook/dinov3-vitb16-pretrain-lvd1689m", 1.0, resize_pad=True,
-                           pretraining_stats=True),
+    "dinov3": VisionRecipe(
+        "hf_vit",
+        "facebook/dinov3-vitb16-pretrain-lvd1689m",
+        1.0,
+        resize_pad=True,
+        pretraining_stats=True,
+    ),
 }
