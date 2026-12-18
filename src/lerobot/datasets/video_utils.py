@@ -351,9 +351,18 @@ class VideoDecoderCache:
         self.max_size: int | None = max_size
         self._cache: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
         self._lock = Lock()
+        self._pid = os.getpid()
+
+    def _reset_if_forked(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # Drop inherited file handles without closing them (parent still owns them).
+            self._cache.clear()
+            self._pid = pid
 
     def __contains__(self, video_path: object) -> bool:
         with self._lock:
+            self._reset_if_forked()
             return str(video_path) in self._cache
 
     def get_decoder(self, video_path: str):
@@ -369,6 +378,7 @@ class VideoDecoderCache:
         video_path = str(video_path)
 
         with self._lock:
+            self._reset_if_forked()
             entry = self._cache.get(video_path)
             if entry is not None:
                 self._cache.move_to_end(video_path)
